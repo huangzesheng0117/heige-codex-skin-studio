@@ -27,6 +27,8 @@ if ($applied.ExitCode -ne 0) {
 $verification = [System.Diagnostics.Stopwatch]::StartNew()
 $lastHealthyTargets = $null
 $lastProblem = "No ready main renderer"
+$lastValidStatus = $null
+$lastProbeError = $null
 while ($verification.Elapsed.TotalSeconds -lt $VerificationTimeoutSeconds) {
     try {
         $remaining = $VerificationTimeoutSeconds - $verification.Elapsed.TotalSeconds
@@ -34,10 +36,29 @@ while ($verification.Elapsed.TotalSeconds -lt $VerificationTimeoutSeconds) {
         $checked = Invoke-ThemeCli -Node $node -Cli $cli -Arguments @('status', '--port', "$Port") -TimeoutSeconds ([Math]::Min(10, $remaining))
         if ($checked.ExitCode -ne 0) { throw "Theme status failed with exit code $($checked.ExitCode): $($checked.Error.Trim())" }
         $status = @($checked.Output | ConvertFrom-Json)
+        # Keep the last renderer evidence independently from CLI/transport
+        # failures. A final probe with only a short deadline remaining must
+        # not replace a useful image diagnosis with a helper timeout.
+        $details = @($status | ForEach-Object {
+            $decode = if ($_.heroDecode) {
+                $_.heroDecode | Select-Object status, reason, elapsedMs, complete, naturalWidth, naturalHeight, visibilityState, reused, errorName
+            } else { $null }
+            [pscustomobject]@{
+                targetId = $_.targetId; documentId = $_.documentId; themeId = $_.themeId
+                ready = $_.ready; healthy = $_.healthy; paused = $_.paused
+                healthIssues = @($_.healthIssues); heroDecode = $decode
+            }
+        })
+        $lastValidStatus = ConvertTo-Json -InputObject $details -Depth 5 -Compress
+        $lastProbeError = $null
         $invalid = @($status | Where-Object { -not $_.ready -or -not $_.healthy -or $_.themeId -ne $Theme })
         if ($status.Count -gt 0 -and $invalid.Count -eq 0) {
             $targets = (@($status | ForEach-Object { "$($_.targetId):$($_.documentId):$($_.themeId)" } | Sort-Object) -join ",")
             if ($targets -eq $lastHealthyTargets) {
+                if ($verification.Elapsed.TotalSeconds -ge $VerificationTimeoutSeconds) {
+                    $lastProblem = "Second healthy observation arrived after the verification deadline"
+                    break
+                }
                 Write-Host "皮肤已应用并通过主窗口健康校验：$Theme"
                 return
             }
@@ -45,13 +66,24 @@ while ($verification.Elapsed.TotalSeconds -lt $VerificationTimeoutSeconds) {
             $lastProblem = "Waiting for a second stable main-renderer observation"
         } else {
             $lastHealthyTargets = $null
-            $lastProblem = "Main renderer is missing, unhealthy, or no longer using theme $Theme"
+            $issues = @($status | ForEach-Object { $_.healthIssues } | Where-Object { $_ })
+            $failures = @($issues | Where-Object { $_ -notin @('main-not-ready', 'target-unavailable', 'hero-decode-timeout') })
+            $wrongTheme = @($status | Where-Object { $_.ready -and $_.themeId -ne $Theme })
+            if ($failures.Count -gt 0 -or $wrongTheme.Count -gt 0) {
+                $lastProblem = "Main renderer health checks reported problems or a different theme; see last valid status"
+            } elseif ($issues -contains 'hero-decode-timeout') {
+                $lastProblem = "Waiting for image decoding confirmation (hero-decode-timeout); image failure has not been established"
+            } else {
+                $lastProblem = "Waiting for a ready main renderer and complete theme health confirmation"
+            }
         }
     } catch {
         $lastHealthyTargets = $null
-        $lastProblem = $_.Exception.Message
+        $lastProbeError = $_.Exception.Message
     }
     $sleepMs = [int][Math]::Max(0, [Math]::Min(2000, [Math]::Floor(($VerificationTimeoutSeconds - $verification.Elapsed.TotalSeconds) * 1000)))
     if ($sleepMs -gt 0) { Start-Sleep -Milliseconds $sleepMs }
 }
-throw "Theme verification did not succeed within $VerificationTimeoutSeconds seconds: $lastProblem. No success was reported; the watcher may retry without restarting the app."
+$evidence = if ($null -ne $lastValidStatus) { " Last valid status: $lastValidStatus." } else { ' No valid main-renderer status was received.' }
+$probeFailure = if ($lastProbeError) { " Last status probe error (separate from renderer health): $lastProbeError." } else { '' }
+throw "Theme verification did not succeed within $VerificationTimeoutSeconds seconds: $lastProblem.$evidence$probeFailure No success was reported; background health checks may continue without restarting the app."

@@ -209,7 +209,9 @@ test("rejects a hero reached through a symlink outside the theme", async () => {
     await withTheme(
       { ...minimalManifest, hero: "images/hero.png" },
       async (root) => {
-        await symlink(outside, join(root, "images"));
+        // A directory junction exercises the same realpath escape on Windows
+        // without requiring the symbolic-link privilege or Developer Mode.
+        await symlink(outside, join(root, "images"), process.platform === "win32" ? "junction" : "dir");
         await assert.rejects(loadTheme(root), /escapes the theme directory/);
       },
     );

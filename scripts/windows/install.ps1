@@ -65,7 +65,7 @@ if ($shouldApply) {
         if ($SkipAutoLoad) {
             $recovery = "Automatic loading was skipped. Completely quit ChatGPT/Codex manually, then run '$target\scripts\windows\apply.ps1' -Theme '$Theme'."
         } else {
-            $recovery = "Automatic loading is enabled and the current session was left running. Completely quit ChatGPT/Codex manually, then open it again."
+            $recovery = "Automatic loading is enabled and the current session was left running. Completely quit ChatGPT/Codex manually using Quit from its tray menu, then reopen the official ChatGPT app. The background loader may reopen that new session once to enable its theme connection. No separate shortcut is needed."
         }
         throw "Theme files are installed, but theme setup is pending. $recovery Original apply error: $applyFailure"
     }

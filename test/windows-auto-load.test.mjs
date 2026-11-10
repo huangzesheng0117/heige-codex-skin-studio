@@ -8,14 +8,19 @@ const disableScriptUrl = new URL("../scripts/windows/disable-auto-load.ps1", imp
 const supervisorScriptUrl = new URL("../scripts/windows/supervise-auto-load.ps1", import.meta.url);
 const commonScriptUrl = new URL("../scripts/windows/lib/common.ps1", import.meta.url);
 
-test("Windows auto-load bounds relaunch attempts in a rolling window", async () => {
+test("Windows auto-load bounds injection retries and uses only guarded fresh-session recovery", async () => {
   const script = await readFile(scriptUrl, "utf8");
   const policy = await readFile(new URL("../scripts/windows/lib/auto-load-policy.ps1", import.meta.url), "utf8");
 
   assert.match(script, /\$MaxRelaunchAttempts = 3/);
   assert.match(script, /\$RelaunchWindowSeconds = 300/);
   assert.match(policy, /Queue\[DateTime\]/);
-  assert.match(script, /RELAUNCH suppressed/);
+  assert.match(script, /INJECT suppressed/);
+  assert.doesNotMatch(script, /-AllowRestart|CloseMainWindow|Stop-Process/);
+  assert.doesNotMatch(policy, /return 'relaunch'/);
+  assert.match(script, /Fully exit ChatGPT[\s\S]*official Windows entry point/);
+  assert.match(script, /Register-FreshStartAttempt/);
+  assert.match(script, /StartTime\.ToUniversalTime\(\)/);
   assert.match(script, /Test-Cdp -Port \$Port/);
   assert.match(script, /auto-load\.defer-pids/);
   assert.match(script, /reason=\$stopReason/);
@@ -28,22 +33,31 @@ test("Windows auto-load uses a restartable logon launcher and removes the legacy
     readFile(supervisorScriptUrl, "utf8"),
   ]);
 
-  assert.match(enableScript, /New-ScheduledTaskTrigger -AtLogOn/);
-  assert.match(enableScript, /RestartCount 10/);
-  assert.match(enableScript, /Start-ScheduledTask -TaskName \$taskName/);
-  assert.match(enableScript, /Remove-ItemProperty .*\$runName/);
+  const registration = await readFile(new URL("../scripts/windows/lib/startup-registration.ps1", import.meta.url), "utf8");
+  assert.match(registration, /New-ScheduledTaskTrigger -AtLogOn/);
+  assert.match(registration, /RestartCount 10/);
+  assert.match(registration, /Remove-ItemProperty .*\$taskName/);
+  assert.doesNotMatch(registration, /-LaunchOnStart/);
+  assert.doesNotMatch(registration, /Disable-CodexNativeStartup/);
+  assert.match(registration, /Restore-CodexNativeStartup/);
+  assert.doesNotMatch(enableScript, /Start-ScheduledTask/);
+  assert.doesNotMatch(enableScript + disableScript, /Stop-ScheduledTask/);
   assert.match(enableScript, /DeferCurrentCodex/);
-  assert.match(enableScript, /CreateShortcut\(\$startupShortcut\)/);
+  assert.match(registration, /CreateShortcut\(\$Path\)/);
   assert.match(enableScript, /function Start-SupervisorDetached/);
   assert.match(enableScript, /Invoke-CimMethod/);
   assert.match(enableScript, /-ClassName Win32_Process/);
   assert.match(enableScript, /-MethodName Create/);
   assert.match(enableScript, /Start-SupervisorDetached/);
   assert.doesNotMatch(enableScript, /Start-Process -FilePath \$powershell/);
-  assert.match(enableScript, /Startup folder with detached supervisor/);
-  assert.match(disableScript, /Unregister-ScheduledTask/);
+  assert.match(registration, /Startup folder with detached supervisor/);
+  assert.match(disableScript, /Disable-ScheduledTask/);
+  assert.doesNotMatch(disableScript, /Unregister-ScheduledTask/);
   assert.match(disableScript, /auto-load-supervisor\.pid/);
   assert.match(supervisorScript, /SUPERVISOR watcher exited/);
+  assert.match(supervisorScript, /\[switch\]\$LaunchOnStart/);
+  assert.doesNotMatch(supervisorScript, /launch-themed-codex\.ps1|Invoke-SupervisorBootstrap/);
+  assert.match(supervisorScript, /Legacy LaunchOnStart is ignored/);
   assert.match(supervisorScript, /while \(-not \(Test-Path -LiteralPath \$disabledPath\)\)/);
 });
 

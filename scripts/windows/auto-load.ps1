@@ -11,6 +11,8 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\common.ps1')
 . (Join-Path $PSScriptRoot 'lib\auto-load-policy.ps1')
+. (Join-Path $PSScriptRoot 'lib\fresh-start-policy.ps1')
+. (Join-Path $PSScriptRoot 'lib\graceful-exit.ps1')
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $OutputEncoding
 
@@ -21,6 +23,10 @@ $logPath = Join-Path $stateRoot 'auto-load.log'
 $pidPath = Join-Path $stateRoot 'auto-load.pid'
 $stopPath = Join-Path $stateRoot 'auto-load.stop'
 $deferPath = Join-Path $stateRoot 'auto-load.defer-pids'
+$recoveryPath = Join-Path $stateRoot 'auto-load.recovery.json'
+$disabledPath = Join-Path $stateRoot 'auto-load.disabled'
+$script:helperPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$script:watcherSessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $mutexName = 'Local\HeiGeCodexSkinStudioAutoLoad'
 New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
 
@@ -29,18 +35,279 @@ function Write-AutoLoadLog {
     try { Add-Content -LiteralPath $logPath -Value "$(Get-Date -Format o) $Message" -Encoding UTF8 } catch {}
 }
 
-function Get-AppSession {
+function Write-StartupWait {
+    param([string]$Key, [string]$Reason)
+    $signature = "${Key}:$Reason"
+    if ($script:lastStartupWait -ne $signature) {
+        Write-AutoLoadLog "WAIT STARTUP identity=$Key $Reason; no shutdown attempt consumed."
+        $script:lastStartupWait = $signature
+    }
+}
+
+function Write-AppWindowObservation {
+    param($Session)
+    $window = $Session.WindowReadiness
+    # IME and other auxiliary windows may appear on every keystroke. Only the
+    # selected window and relevant Chromium main windows explain readiness.
+    $candidates = ($window.Windows | Where-Object {
+        $_.ClassName -eq 'Chrome_WidgetWin_1' -or "$($_.Handle)" -eq "$($window.Handle)"
+    } | ForEach-Object {
+        "handle=$($_.Handle),class=$($_.ClassName),visible=$($_.Visible),enabled=$($_.Enabled),hung=$($_.Hung)"
+    } | Sort-Object) -join ';'
+    $signature = "$($Session.Key):$($window.Ready):$($window.Mode):$($window.Handle):$($window.Reason):$($window.EvidenceKind):$candidates"
+    if ($signature -eq $script:lastWindowObservationSignature) { return }
+    Write-AutoLoadLog "WINDOW identity=$($Session.Key) ready=$($window.Ready) mode=$($window.Mode) handle=$($window.Handle) reason=$($window.Reason) evidence=$($window.EvidenceKind) readyAt=$($window.ReadyAtUtc) candidates=[$candidates]."
+    $script:lastWindowObservationSignature = $signature
+}
+
+function Get-AppObservation {
     param([string]$AppPath)
     $name = [System.IO.Path]::GetFileName($AppPath).Replace("'", "''")
-    $main = Get-CimInstance Win32_Process -Filter "Name='$name'" -ErrorAction Stop |
-        Where-Object { $_.ExecutablePath -eq $AppPath -and $_.CommandLine -notmatch '\s--type=' } |
-        Sort-Object CreationDate | Select-Object -First 1
-    if (-not $main) { return $null }
-    [pscustomobject]@{
-        Key = "$($main.ProcessId):$($main.CreationDate.Ticks)"
-        Id = $main.ProcessId
-        HasDebugPort = $main.CommandLine -match "--remote-debugging-port(?:=|\s+)$Port(?:\s|$)"
+    $issues = [Collections.Generic.List[string]]::new()
+    $sessions = [Collections.Generic.List[object]]::new()
+    try { $candidates = @(Get-CimInstance Win32_Process -Filter "Name='$name' AND SessionId=$script:watcherSessionId" -ErrorAction Stop) }
+    catch {
+        return [pscustomobject]@{ Sessions = @(); RecoverySafe = $false; Issues = @("process discovery unavailable: $($_.Exception.Message)") }
     }
+    foreach ($candidate in $candidates) {
+        $missing = @('ExecutablePath', 'CommandLine', 'CreationDate' | Where-Object { [string]::IsNullOrWhiteSpace("$($candidate.$_)") })
+        # Known child processes need no app-level identity lookup. Unknown
+        # candidates still block recovery, but must not stop CDP health checks.
+        if ($missing.Count -eq 0 -and $candidate.CommandLine -match '\s--type=') { continue }
+        try {
+            $process = Get-Process -Id $candidate.ProcessId -ErrorAction Stop
+            if ($process.HasExited) { continue }
+        } catch {
+            if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*' -or $_.CategoryInfo.Category -eq 'ObjectNotFound') { continue }
+            $issues.Add("pid=$($candidate.ProcessId) parent=$($candidate.ParentProcessId) identity unavailable: $($_.Exception.Message)")
+            continue
+        }
+        if ($missing.Count -gt 0) {
+            $issues.Add("pid=$($candidate.ProcessId) parent=$($candidate.ParentProcessId) missing=$($missing -join ',')")
+            continue
+        }
+        try {
+            $startedUtc = $process.StartTime.ToUniversalTime()
+            if ($process.Path -ne $candidate.ExecutablePath -or $process.SessionId -ne $script:watcherSessionId -or
+                [Math]::Abs(($startedUtc - $candidate.CreationDate.ToUniversalTime()).TotalMilliseconds) -gt 1) {
+                throw 'identity changed during discovery'
+            }
+            # Keep exact .NET FILETIME, not the truncated CIM timestamp.
+            $fileTime = $startedUtc.ToFileTimeUtc()
+            $window = [pscustomobject]@{ Ready = $false; Handle = '0'; Mode = 'none'; Reason = 'window-probe-unavailable'; Windows = @(); EvidenceKind = ''; ReadyAtUtc = $null }
+            try {
+                $age = ([DateTime]::UtcNow - $startedUtc).TotalSeconds
+                $window = Get-AppWindowReadiness -ProcessId $candidate.ProcessId -ExecutablePath $process.Path `
+                    -StartTimeFileTime $fileTime -AllowHiddenStartup:($age -ge 0 -and $age -le 180)
+            } catch { $window.Reason = "window-probe-failed: $($_.Exception.Message)" }
+            $sessions.Add([pscustomobject]@{
+                Key = "$($candidate.ProcessId):$fileTime"
+                Id = $candidate.ProcessId; StartTimeFileTime = $fileTime; StartedUtc = $startedUtc
+                AppPath = $process.Path; MetadataKnown = $true
+                HasDebugPort = $candidate.CommandLine -match '--remote-debugging-(?:port|pipe)(?:=|\s|$)'
+                WindowReady = [bool]$window.Ready; WindowHandle = "$($window.Handle)"
+                WindowMode = $window.Mode; WindowReadiness = $window
+            })
+        } catch { $issues.Add("pid=$($candidate.ProcessId) parent=$($candidate.ParentProcessId) $($_.Exception.Message)") }
+    }
+    if ($sessions.Count -gt 1) { $issues.Add('multiple main app processes are present') }
+    [pscustomobject]@{ Sessions = @($sessions.ToArray()); RecoverySafe = $issues.Count -eq 0; Issues = @($issues.ToArray()) }
+}
+
+function Get-AppSession {
+    param([string]$AppPath)
+    $observation = Get-AppObservation -AppPath $AppPath
+    if (-not $observation.RecoverySafe) { throw "App recovery identity is uncertain: $($observation.Issues -join '; ')" }
+    $matching = @($observation.Sessions | Where-Object { $_.AppPath -eq $AppPath })
+    if ($matching.Count -eq 1) { return $matching[0] }
+    return $null
+}
+
+function Update-ObservedAppRuntime {
+    param([hashtable]$Runtime, $Observation, [DateTime]$Now)
+    $matching = @($Observation.Sessions | Where-Object { $_.AppPath -eq $Runtime.App })
+    $otherPaths = @($Observation.Sessions | Where-Object { $_.AppPath -ne $Runtime.App } | ForEach-Object { $_.AppPath } | Sort-Object -Unique)
+    $signature = $otherPaths -join '|'
+    $mismatch = $matching.Count -eq 0 -and $otherPaths.Count -gt 0
+    $refreshForMismatch = $mismatch -and ($signature -ne $Runtime.MismatchSignature -or $Now -ge $Runtime.NextMismatchRefresh)
+    if ($Now -lt $Runtime.NextRefresh -and -not $refreshForMismatch) { return $false }
+    # The normal 60s refresh is only a fallback. A known main process at a new
+    # path invalidates the cached package immediately, with 5s retries while
+    # Windows package registration is still catching up.
+    $Runtime.MismatchSignature = $signature
+    $Runtime.NextMismatchRefresh = $Now.AddSeconds(5)
+    $Runtime.NextRefresh = $Now.AddSeconds(60)
+    $appPath = Get-CodexApp
+    $nodePath = Get-NodeRuntime -AppPath $appPath
+    $Runtime.App = $appPath; $Runtime.Node = $nodePath
+    return $true
+}
+
+function Get-RemainingAppProcesses {
+    param([string]$AppPath)
+    $name = [IO.Path]::GetFileName($AppPath).Replace("'", "''")
+    # Include child processes and other installed versions. A user's competing
+    # launch or tray process must prevent us from activating another instance.
+    @(Get-CimInstance Win32_Process -Filter "Name='$name' AND SessionId=$script:watcherSessionId" -ErrorAction Stop)
+}
+
+function Invoke-RecoveryExitRequest {
+    param($Session, [switch]$ProbeOnly)
+    $arguments = @('-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+        (Join-Path $PSScriptRoot 'request-app-exit.ps1'), '-ProcessId', "$($Session.Id)",
+        '-ExecutablePath', $Session.AppPath, '-StartTimeFileTime', "$($Session.StartTimeFileTime)",
+        '-ExpectedWindowHandle', "$($Session.WindowHandle)", '-ExpectedWindowMode', "$($Session.WindowMode)")
+    if ($Session.WindowMode -eq 'hidden-startup') { $arguments += '-AllowHiddenStartup' }
+    if ($ProbeOnly) { $arguments += '-ProbeOnly' }
+    $result = Invoke-ThemeCli -Node $script:helperPowerShell -Cli '-NoProfile' -Arguments $arguments -TimeoutSeconds 60
+    if ($result.ExitCode -ne 0) { throw "Normal app exit failed (exit $($result.ExitCode)): $($result.Error) $($result.Output)" }
+    $receipt = $result.Output | ConvertFrom-Json -ErrorAction Stop
+    if ($receipt.processId -ne $Session.Id -or "$($receipt.startTimeFileTime)" -cne "$($Session.StartTimeFileTime)" -or $receipt.shutdownAttempted -isnot [bool]) {
+        throw "Exit helper receipt identity or shutdown state was not confirmed: $($result.Output)"
+    }
+    if ($receipt.status -eq 'not-ready' -and $receipt.shutdownAttempted -eq $false) { return $receipt }
+    if ($ProbeOnly -and $receipt.status -eq 'ready' -and $receipt.shutdownAttempted -eq $false) { return $receipt }
+    if ($receipt.exited -ne $true -or $receipt.status -notin @('exited', 'already-exited')) { throw "App exit was not confirmed: $($result.Output)" }
+    if ($ProbeOnly) { return $receipt }
+    Write-AutoLoadLog "RECOVERY EXIT pid=$($Session.Id) status=$($receipt.status); no force-stop was used."
+    return $receipt
+}
+
+function Invoke-RecoveryApply {
+    param([string]$SelectedTheme)
+    # Without AllowRestart, this entry point refuses to close a competing app.
+    & (Join-Path $PSScriptRoot 'apply.ps1') -Theme $SelectedTheme -Port $Port |
+        ForEach-Object { Write-AutoLoadLog "RECOVERY APPLY $_" }
+}
+
+function Wait-AppRecoveryExit {
+    param($Session, [hashtable]$RecoveryState, [double]$TimeoutSeconds = 10)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $remaining = @(Get-RemainingAppProcesses -AppPath $Session.AppPath)
+        if ($remaining.Count -eq 0) { return }
+        if (@($remaining | Where-Object { [string]::IsNullOrWhiteSpace($_.CommandLine) -or [string]::IsNullOrWhiteSpace($_.ExecutablePath) }).Count -gt 0) {
+            throw 'Unknown app process metadata remains after exit; no activation is permitted.'
+        }
+        $mains = @($remaining | Where-Object { $_.CommandLine -notmatch '\s--type=' })
+        if ($mains.Count -gt 0) {
+            $originalRemains = $false; $competingMain = $false
+            foreach ($main in $mains) {
+                $existing = Get-AppSession -AppPath $main.ExecutablePath
+                if ($existing -and $existing.Key -eq $Session.Key) { $originalRemains = $true }
+                elseif ($existing) {
+                    $competingMain = $true
+                    Protect-FreshStartSession $RecoveryState $existing.Key 'user launched another app during recovery'
+                }
+            }
+            if (-not $originalRemains -and -not $competingMain) {
+                if ($timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw 'App process discovery did not settle before the exit deadline; no activation was attempted.' }
+                Start-Sleep -Milliseconds 250
+                continue
+            }
+            $RecoveryState.PendingRecovery = $null
+            $RecoveryState.Dirty = $true
+            Save-FreshStartState $RecoveryState $recoveryPath
+            if ($originalRemains -and -not $competingMain) {
+                throw 'Original app session declined or did not complete normal exit; its single attempted recovery remains consumed, and it will not be closed again.'
+            }
+            throw 'A new user launch was detected; leaving it running without activation.'
+        }
+        if ($timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw 'App child processes did not finish exiting within 10 seconds; no activation was attempted.' }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+function Protect-RecoverySuccessor {
+    param([hashtable]$RecoveryState)
+    try {
+        $successor = Get-AppSession -AppPath (Get-CodexApp)
+        if ($successor) {
+            Protect-FreshStartSession $RecoveryState $successor.Key 'automatic recovery successor; never close again even if theme verification fails'
+            $RecoveryState.PendingRecovery = $null
+            $RecoveryState.Dirty = $true
+            Save-FreshStartState $RecoveryState $recoveryPath
+        }
+    } catch {
+        # The already-committed pending chain protects a later observation.
+        Write-AutoLoadLog "RECOVERY successor protection remains pending: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-NewAppRecovery {
+    param($Session, [string]$AppPath, [string]$SelectedTheme, [hashtable]$RecoveryState)
+    if ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $disabledPath)) { return }
+    if (Test-Cdp -Port $Port) {
+        Protect-FreshStartSession $RecoveryState $Session.Key 'endpoint recovered before exit request'
+        Save-FreshStartState $RecoveryState $recoveryPath
+        Write-AutoLoadLog 'RECOVERY cancelled because the debug endpoint recovered.'
+        return
+    }
+    if ((Get-CodexApp) -ne $AppPath) { throw 'Installed app changed before recovery; rediscovering without closing the session.' }
+    $current = Get-AppSession -AppPath $AppPath
+    if (-not $current -or $current.Key -ne $Session.Key -or $current.AppPath -ne $Session.AppPath) {
+        throw 'App identity changed before recovery; no exit request was sent.'
+    }
+    $decision = Get-FreshStartDecision -State $RecoveryState -Key $current.Key -Now ([DateTime]::UtcNow) `
+        -StartedUtc $current.StartedUtc -MetadataKnown $current.MetadataKnown -HasDebugPort $current.HasDebugPort `
+        -WindowReady $current.WindowReady -WindowHandle $current.WindowHandle `
+        -WindowMode $current.WindowMode `
+        -Maximum $MaxRelaunchAttempts -WindowSeconds $RelaunchWindowSeconds
+    if ($decision.Waiting) { Write-StartupWait $current.Key $decision.Reason; return }
+    if (-not $decision.Allowed) { throw "App recovery cancelled: $($decision.Reason)." }
+    $probe = Invoke-RecoveryExitRequest -Session $current -ProbeOnly
+    if ($probe.status -eq 'not-ready') {
+        $RecoveryState.Readiness.Remove($current.Key)
+        Write-StartupWait $current.Key "normal-exit readiness probe: $($probe.reason)"
+        return
+    }
+    if ($probe.exited -eq $true) {
+        Write-AutoLoadLog "RECOVERY cancelled: session $($current.Key) exited before any shutdown request."
+        return
+    }
+    if ($probe.windowMode -ne $current.WindowMode -or "$($probe.windowHandle)" -cne "$($current.WindowHandle)") {
+        $RecoveryState.Readiness.Remove($current.Key)
+        Write-StartupWait $current.Key 'window mode or handle changed during the normal-exit readiness probe; stability must be observed again'
+        return
+    }
+    $reservedUtc = [DateTime]::UtcNow
+    Register-FreshStartAttempt -State $RecoveryState -Key $current.Key -Now $reservedUtc -Path $recoveryPath
+    if (Test-Cdp -Port $Port) {
+        Protect-FreshStartSession $RecoveryState $current.Key 'endpoint recovered after attempt was reserved'
+        $RecoveryState.PendingRecovery = $null
+        $RecoveryState.Dirty = $true
+        Save-FreshStartState $RecoveryState $recoveryPath
+        Write-AutoLoadLog 'RECOVERY cancelled because the endpoint recovered before the normal exit request.'
+        return
+    }
+    Write-AutoLoadLog "RECOVERY normal-exit-once pid=$($current.Id) identity=$($current.Key) executable=$AppPath."
+    $exitError = $null
+    try {
+        $receipt = Invoke-RecoveryExitRequest -Session $current
+        if ($receipt.status -eq 'not-ready' -and $receipt.shutdownAttempted -eq $false) {
+            # The adapter already verified exit0, exact PID/FILETIME and a
+            # Boolean shutdownAttempted. Failed or uncertain calls never refund.
+            Release-FreshStartReservation $RecoveryState $current.Key $reservedUtc $recoveryPath
+            Write-StartupWait $current.Key "normal-exit readiness changed: $($receipt.reason)"
+            return
+        }
+    }
+    catch {
+        $exitError = $_.Exception.Message
+        Write-AutoLoadLog "RECOVERY EXIT ERROR $exitError"
+    }
+    # The helper can report an error after the app has already exited (for
+    # example during RM cleanup). Finish the paired launch only if independent
+    # process discovery confirms that all app processes have actually exited.
+    Wait-AppRecoveryExit -Session $current -RecoveryState $RecoveryState
+    if ($exitError) { Write-AutoLoadLog "RECOVERY EXIT WARNING $exitError All app processes are now gone; safe official activation will continue." }
+    if ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $disabledPath)) {
+        Write-AutoLoadLog 'RECOVERY activation cancelled by a loader stop/disable request.'
+        return
+    }
+    try { Invoke-RecoveryApply -SelectedTheme $SelectedTheme }
+    finally { Protect-RecoverySuccessor -RecoveryState $RecoveryState }
+    Write-AutoLoadLog "RESULT SUCCESS mode=recovery theme=$SelectedTheme; official app activation and theme verification completed."
 }
 
 function Get-ThemeStatus {
@@ -51,6 +318,21 @@ function Get-ThemeStatus {
     @($result.Output | ConvertFrom-Json)
 }
 
+function Write-ThemeHealthWait {
+    param([array]$Pending)
+    # Elapsed time and visibility can change every probe. Deduplicate on the
+    # actual target/document/theme/reason transition rather than those values.
+    $signature = ($Pending | ForEach-Object {
+        "$($_.TargetId):$($_.DocumentId):$($_.Theme):$($_.Issues -join ','):$($_.Decode.reason)"
+    } | Sort-Object) -join ';'
+    if ($signature -eq $script:lastHealthWaitSignature) { return }
+    $details = ($Pending | ForEach-Object {
+        "target=$($_.TargetId) document=$($_.DocumentId) theme=$($_.Theme) issues=$($_.Issues -join ',') decode=$($_.Decode.status) reason=$($_.Decode.reason) elapsedMs=$($_.Decode.elapsedMs) complete=$($_.Decode.complete) size=$($_.Decode.naturalWidth)x$($_.Decode.naturalHeight) visibility=$($_.Decode.visibilityState)"
+    }) -join '; '
+    Write-AutoLoadLog "HEALTH WAIT $details; image verification remains pending, with no further injection requested."
+    $script:lastHealthWaitSignature = $signature
+}
+
 function Invoke-ThemeInjection {
     param([string]$SelectedTheme, [string]$TargetId)
     $arguments = @('apply', '--theme', $SelectedTheme, '--port', "$Port", '--target', $TargetId)
@@ -59,8 +341,15 @@ function Invoke-ThemeInjection {
     foreach ($line in @($result.Error -split '\r?\n')) { if ($line) { Write-AutoLoadLog "INJECT STDERR $line" } }
     if ($result.ExitCode -ne 0) { throw "Theme injection failed with exit code $($result.ExitCode)." }
     $verified = @(Get-ThemeStatus | Where-Object { $_.targetId -eq $TargetId })
+    if ($verified.Count -eq 1 -and $verified[0].themeId -eq $SelectedTheme -and
+        (Test-ThemeDecodePending -Entry $verified[0])) {
+        $pending = @(Get-ThemeRepairPlan -Memory (New-ThemeChoiceMemory $SelectedTheme) -Status $verified)
+        Write-ThemeHealthWait -Pending $pending
+        return
+    }
     if ($verified.Count -ne 1 -or -not $verified[0].healthy -or $verified[0].themeId -ne $SelectedTheme) {
-        throw "Theme verification failed after injection (target=$TargetId); waiting for the renderer to settle."
+        $issues = ($verified | ForEach-Object { "issues=$($_.healthIssues -join ',') decode=$($_.heroDecode.status) reason=$($_.heroDecode.reason)" }) -join '; '
+        throw "Theme verification failed after injection (target=$TargetId); waiting for the renderer to settle. $issues"
     }
     Write-AutoLoadLog "RESULT SUCCESS mode=inject theme=$SelectedTheme target=$TargetId."
 }
@@ -78,20 +367,26 @@ try {
         Move-Item -LiteralPath $logPath -Destination "$logPath.old" -Force
     }
     Set-Content -LiteralPath $pidPath -Value $PID -Encoding ASCII
-    Write-AutoLoadLog "WATCHER started pid=$PID theme=$Theme port=$Port poll=$($PollSeconds)s health=$($HealthCheckSeconds)s policy=2."
+    Write-AutoLoadLog "WATCHER started pid=$PID theme=$Theme port=$Port poll=$($PollSeconds)s health=$($HealthCheckSeconds)s policy=7."
     $ignoredCodexCliOverride = Disable-ExternalCodexCliOverride
     if (-not [string]::IsNullOrWhiteSpace($ignoredCodexCliOverride)) {
         Write-AutoLoadLog 'RUNTIME bundled Codex enforced; inherited CODEX_CLI_PATH was ignored for watcher descendants.'
     }
     $app = Get-CodexApp
     $script:node = Get-NodeRuntime -AppPath $app
-    $nextAppRefresh = [DateTime]::UtcNow.AddSeconds(60)
-    # Maintenance/re-enabling must never close an already-open user session.
-    $initialSession = Get-AppSession -AppPath $app
-    $initialKey = if ($initialSession) { $initialSession.Key } else { '' }
-    $policy = New-AutoLoadPolicy -ProtectedAppKey $initialKey
+    $runtime = @{ App = $app; Node = $script:node; NextRefresh = [DateTime]::UtcNow.AddSeconds(60); NextMismatchRefresh = [DateTime]::MinValue; MismatchSignature = '' }
+    $policy = New-AutoLoadPolicy
+    try { $recoveryState = Read-FreshStartState -Path $recoveryPath }
+    catch {
+        $recoveryState = New-FreshStartState
+        $recoveryState.PersistenceHealthy = $false
+        Write-AutoLoadLog "RECOVERY DISABLED journal could not be read: $($_.Exception.Message) Theme health checks remain active."
+    }
     $choices = New-ThemeChoiceMemory -DefaultTheme $Theme
     $lastHealthSignature = ''
+    $script:lastHealthWaitSignature = ''
+    $lastDiscoveryIssue = ''
+    $script:lastWindowObservationSignature = ''
     $deferredProcessIds = @()
     if (Test-Path -LiteralPath $deferPath) {
         foreach ($line in @(Get-Content -LiteralPath $deferPath)) {
@@ -120,45 +415,76 @@ try {
         $session = $null
         try {
             $now = [DateTime]::UtcNow
-            # Backoff also covers discovery/probe exceptions, not only the
-            # injection branch; stop requests above remain responsive.
-            if ($now -lt $policy.NextRetry) {
-                if ($Once) { $stopReason = 'once completed during backoff'; break }
-                Start-Sleep -Seconds $PollSeconds
-                continue
+            # Discovery continues during CLI/recovery backoff so a new package
+            # or process cannot lose its entire fresh-start observation window.
+            $observation = Get-AppObservation -AppPath $app
+            try {
+                if (Update-ObservedAppRuntime -Runtime $runtime -Observation $observation -Now $now) {
+                    $app = $runtime.App; $script:node = $runtime.Node
+                }
+            } catch {
+                $observation.RecoverySafe = $false
+                $observation.Issues += "installed runtime could not be refreshed: $($_.Exception.Message)"
             }
-            if ($now -ge $nextAppRefresh) {
-                $app = Get-CodexApp
-                $script:node = Get-NodeRuntime -AppPath $app
-                $nextAppRefresh = $now.AddSeconds(60)
+            $issueSignature = $observation.Issues -join '; '
+            if ($issueSignature -ne $lastDiscoveryIssue) {
+                if ($issueSignature) { Write-AutoLoadLog "DISCOVERY recovery paused: $issueSignature. CDP health observation continues." }
+                elseif ($lastDiscoveryIssue) { Write-AutoLoadLog 'DISCOVERY process metadata is complete again.' }
+                $lastDiscoveryIssue = $issueSignature
             }
-            $session = Get-AppSession -AppPath $app
+            $matchingSessions = @($observation.Sessions | Where-Object { $_.AppPath -eq $app })
+            $session = if ($matchingSessions.Count -eq 1) { $matchingSessions[0] } else { $null }
+            if ($session) { Write-AppWindowObservation -Session $session }
             $key = if ($session) { $session.Key } else { '' }
             if ($key -ne $policy.AppKey) {
                 $choices = New-ThemeChoiceMemory -DefaultTheme $choices.LastTheme
                 $lastHealthSignature = ''
+                $script:lastHealthWaitSignature = ''
                 if ($session) { Write-AutoLoadLog "APP observed pid=$($session.Id) executable=$app debug=$($session.HasDebugPort)." }
             }
             $cdpReady = Test-Cdp -Port $Port
+            $now = [DateTime]::UtcNow
             $debug = $false
             if ($session) { $debug = $session.HasDebugPort }
+            $recoveryDecision = [pscustomobject]@{ Allowed = $false; Waiting = $false; Reason = 'no running app' }
+            if ($session) {
+                $recoveryDecision = Get-FreshStartDecision -State $recoveryState -Key $session.Key -Now $now `
+                    -StartedUtc $session.StartedUtc -MetadataKnown ($session.MetadataKnown -and $observation.RecoverySafe) -CdpReady $cdpReady -HasDebugPort $debug `
+                    -WindowReady $session.WindowReady -WindowHandle $session.WindowHandle -Observe `
+                    -WindowMode $session.WindowMode `
+                    -Maximum $MaxRelaunchAttempts -WindowSeconds $RelaunchWindowSeconds
+                if ($recoveryState.Dirty -and $recoveryState.PersistenceHealthy) {
+                    try { Save-FreshStartState -State $recoveryState -Path $recoveryPath }
+                    catch {
+                        $recoveryDecision = [pscustomobject]@{ Allowed = $false; Waiting = $false; Reason = 'recovery journal could not be saved' }
+                        Write-AutoLoadLog "RECOVERY DISABLED journal save failed: $($_.Exception.Message) Theme health checks remain active."
+                    }
+                }
+            }
             $actionArgs = @{
                 State = $policy; Now = $now; AppKey = $key; CdpReady = $cdpReady
-                HasDebugPort = $debug; HealthSeconds = $HealthCheckSeconds
+                HasDebugPort = $debug; CanRecover = $recoveryDecision.Allowed; HealthSeconds = $HealthCheckSeconds
             }
             $action = Get-AutoLoadAction @actionArgs
-            if ($action -eq 'manual') {
-                Write-AutoLoadLog 'WAIT CDP unavailable for an existing/debug-enabled session; leaving it running. If it does not recover, manually exit and reopen ChatGPT.'
+            if ($recoveryDecision.Waiting -and -not $cdpReady) {
+                $policy.ManualNotified = $false
+                Write-StartupWait $key $recoveryDecision.Reason
+            } elseif ($action -eq 'manual') {
+                Write-AutoLoadLog "WAIT MANUAL CDP unavailable pid=$($session.Id) debug=$debug port=$Port reason=$($recoveryDecision.Reason); leaving the app running. Fully exit ChatGPT, including its tray/background process, then reopen it from the official Windows entry point."
+            } elseif ($action -eq 'recover') {
+                Invoke-NewAppRecovery -Session $session -AppPath $app -SelectedTheme $choices.LastTheme -RecoveryState $recoveryState
+                $policy.NextHealth = [DateTime]::MinValue
             } elseif ($action -eq 'health') {
                 $status = @(Get-ThemeStatus)
                 if ($status.Count -eq 0) { throw 'Main renderer is not ready; waiting without restarting ChatGPT.' }
                 $repairs = @(Get-ThemeRepairPlan -Memory $choices -Status $status)
+                if (@($repairs | Where-Object { -not $_.Pending }).Count -gt 0) { $script:lastHealthWaitSignature = '' }
                 $didRepair = $false
                 $budgetBlocked = $false
                 foreach ($repair in $repairs) {
                     # A rebuilding window must not block repairs in other,
                     # already-ready windows. Report unresolved targets below.
-                    if (-not $repair.Ready) { continue }
+                    if (-not $repair.Ready -or $repair.Pending) { continue }
                     if (-not (Request-AutoLoadRepair -State $policy -Now ([DateTime]::UtcNow) -Kind inject)) {
                         if ($policy.BudgetReport) { Write-AutoLoadLog "INJECT suppressed after 3 attempts in 300s; retryAfter=$($policy.BudgetRetryAt.ToString('o'))." }
                         $budgetBlocked = $true
@@ -179,29 +505,18 @@ try {
                         $lastHealthSignature = $signature
                     }
                     Reset-AutoLoadFailures -State $policy
+                    $script:lastHealthWaitSignature = ''
+                } elseif ($remaining.Count -gt 0 -and @($remaining | Where-Object { -not $_.Pending }).Count -eq 0) {
+                    # Pending probes retain their health interval, without
+                    # failures, reinjection, or an unverified HEALTH OK.
+                    Write-ThemeHealthWait -Pending $remaining
+                    $lastHealthSignature = ''
                 } elseif (-not $budgetBlocked) {
                     $unresolved = ($remaining | ForEach-Object { "target=$($_.TargetId) ready=$($_.Ready) issues=$($_.Issues -join ',')" }) -join '; '
                     throw "Theme health is not ready or remains unhealthy; rediscovering after backoff. $unresolved"
                 }
-            } elseif ($action -eq 'relaunch') {
-                $budgetArgs = @{
-                    State = $policy; Now = $now; Kind = 'relaunch'
-                    Maximum = $MaxRelaunchAttempts; WindowSeconds = $RelaunchWindowSeconds
-                }
-                if (Request-AutoLoadRepair @budgetArgs) {
-                    Write-AutoLoadLog "RELAUNCH confirmed new non-debug session pid=$($session.Id); graceful restart only."
-                    & (Join-Path $PSScriptRoot 'apply.ps1') -Theme $choices.LastTheme -Port $Port -AllowRestart 2>&1 |
-                        ForEach-Object { Write-AutoLoadLog "APPLY $_" }
-                    # apply.ps1 throws on CLI errors and performs its own all-main verification.
-                    Write-AutoLoadLog "RESULT SUCCESS mode=relaunch theme=$($choices.LastTheme)."
-                    Reset-AutoLoadFailures -State $policy
-                    $policy.NextHealth = [DateTime]::MinValue
-                } elseif ($policy.BudgetReport) {
-                    Write-AutoLoadLog "RELAUNCH suppressed after $MaxRelaunchAttempts attempts in $($RelaunchWindowSeconds)s; retryAfter=$($policy.BudgetRetryAt.ToString('o'))."
-                }
             }
         } catch {
-            if ($action -eq 'relaunch' -and $session) { [void]$policy.Protected.Add($session.Key) }
             $delay = Register-AutoLoadFailure -State $policy -Now ([DateTime]::UtcNow)
             Write-AutoLoadLog "RESULT FAILED action=$action retryIn=$($delay)s $($_.Exception.Message)"
         }

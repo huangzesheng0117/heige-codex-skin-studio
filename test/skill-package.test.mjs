@@ -92,8 +92,13 @@ test("packages and installs a self-contained Windows distribution", {
     "scripts/windows/install.ps1",
     "scripts/windows/lib/common.ps1",
     "scripts/windows/lib/auto-load-policy.ps1",
+    "scripts/windows/lib/fresh-start-policy.ps1",
+    "scripts/windows/lib/startup-registration.ps1",
+    "scripts/windows/lib/startup-evidence.ps1",
+    "scripts/windows/lib/graceful-exit.ps1",
     "scripts/windows/auto-load.ps1",
     "scripts/windows/supervise-auto-load.ps1",
+    "scripts/windows/request-app-exit.ps1",
   ]) {
     await access(join(installed, relative));
   }

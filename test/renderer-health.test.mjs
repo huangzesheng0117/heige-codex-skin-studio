@@ -7,15 +7,16 @@ import { buildSkinMenuScript } from "../src/skin-menu.mjs";
 
 const heroUrl = "data:image/png;base64,AAAA";
 
-async function probe(overrides = {}) {
+function probeFixture(overrides = {}) {
   const html = { dataset: { heigeCodexSkin: "demo", ...overrides.dataset } };
   const root = {};
   const main = { getBoundingClientRect: () => ({ width: 1000, height: 800 }) };
   const hiddenMain = { getBoundingClientRect: () => ({ width: 0, height: 0 }) };
-  const style = { textContent: overrides.styleText ?? "#root { background: ... }" };
+  const style = { get textContent() { return overrides.styleText ?? "#root { background: ... }"; } };
   const document = {
     documentElement: html,
     readyState: overrides.readyState ?? "complete",
+    visibilityState: overrides.visibilityState ?? "visible",
     querySelectorAll: (selector) => selector.startsWith("#")
       ? Array.from({ length: selector.endsWith("style")
         ? overrides.styleCount ?? 1 : overrides.menuCount ?? 1 }, () => style)
@@ -24,31 +25,49 @@ async function probe(overrides = {}) {
     querySelector: () => overrides.noMain ? null : main,
     getElementById: () => root,
   };
+  const images = [];
   class Image {
     naturalWidth = overrides.emptyImage ? 0 : 3840;
     naturalHeight = 2160;
+    complete = overrides.complete ?? true;
+    constructor() { images.push(this); }
     decode() {
-      if (overrides.decode === "reject") return Promise.reject(new Error("bad image"));
+      if (overrides.decodeImpl) return overrides.decodeImpl(this);
+      if (overrides.decode === "reject") return Promise.reject(overrides.error ?? new Error("bad image"));
       if (overrides.decode === "hang") return new Promise(() => {});
+      if (overrides.decode === "load-error") {
+        this.naturalWidth = 0;
+        this.naturalHeight = 0;
+        this.onerror?.();
+        return new Promise(() => {});
+      }
       return Promise.resolve();
     }
   }
-  const state = await vm.runInNewContext(buildSkinStatusExpression({ decodeTimeoutMs: 8 }), {
+  const context = vm.createContext({
     document, Image, setTimeout, clearTimeout,
     performance: { timeOrigin: overrides.documentId ?? 1234 },
     getComputedStyle: (node) => node === html
       ? { getPropertyValue: () => overrides.hero ?? `url("${heroUrl}")` }
-      : node === root ? { backgroundImage: overrides.rootBackground ?? `url("${heroUrl}")` }
+      : node === root ? { backgroundImage: overrides.rootBackground ?? overrides.hero ?? `url("${heroUrl}")` }
         : { backgroundColor: overrides.mainBackground ?? "rgba(0, 0, 0, 0)" },
   });
-  return JSON.parse(JSON.stringify(state));
+  return { context, images, run: async () => JSON.parse(JSON.stringify(await vm.runInContext(
+    buildSkinStatusExpression({ decodeTimeoutMs: overrides.decodeTimeoutMs ?? 8 }), context,
+  ))) };
 }
 
+async function probe(overrides = {}) { return probeFixture(overrides).run(); }
+
 test("health probe verifies the effective image and transparent content surface", async () => {
-  assert.deepEqual(await probe(), {
+  const { heroDecode, ...health } = await probe();
+  assert.deepEqual(health, {
     installed: true, menu: true, themeId: "demo", ready: true,
     healthy: true, paused: false, healthIssues: [], documentId: 1234,
   });
+  assert.equal(heroDecode.status, "decoded");
+  assert.equal(heroDecode.reason, null);
+  assert.equal(heroDecode.naturalWidth, 3840);
   const covered = await probe({ mainBackground: "rgb(255, 255, 255)" });
   assert.equal(covered.healthy, false);
   assert.deepEqual(covered.healthIssues, ["main-surface-opaque"]);
@@ -66,13 +85,163 @@ test("health probe detects missing and duplicate style/menu nodes", async () => 
   }
 });
 
-test("health probe bounds image decoding and treats decode failures as unhealthy", async () => {
-  for (const decode of ["reject", "hang"]) {
+test("health probe distinguishes bounded waiting, load failure and decode failure", async () => {
+  for (const [decode, issue, status, reason] of [
+    ["reject", "hero-decode-failed", "failed", "decode-error"],
+    ["hang", "hero-decode-timeout", "pending", "timeout"],
+    ["load-error", "hero-load-failed", "failed", "load-error"],
+  ]) {
     const result = await probe({ decode });
     assert.equal(result.healthy, false);
-    assert.ok(result.healthIssues.includes("hero-decode-failed"));
+    assert.equal(result.ready, true, "image waiting must not change DOM readiness");
+    assert.deepEqual(result.healthIssues, [issue]);
+    assert.equal(result.heroDecode.status, status);
+    assert.equal(result.heroDecode.reason, reason);
+    assert.ok(result.heroDecode.elapsedMs >= 0);
   }
   assert.ok((await probe({ hero: "none" })).healthIssues.includes("hero-data-missing"));
+  const empty = await probe({ emptyImage: true });
+  assert.deepEqual(empty.healthIssues, ["hero-decode-failed"]);
+  assert.equal(empty.heroDecode.reason, "empty-image");
+  const rejectedEmpty = await probe({ emptyImage: true, decode: "reject" });
+  assert.deepEqual(rejectedEmpty.healthIssues, ["hero-load-failed"], "completed broken images are a load failure even before onerror arrives");
+});
+
+test("pending decode is reused and late completion becomes healthy without reinjection", async () => {
+  let finish;
+  const fixture = probeFixture({ visibilityState: "hidden", decodeImpl: () => new Promise((resolve) => { finish = resolve; }) });
+  const first = await fixture.run();
+  const second = await fixture.run();
+  assert.deepEqual(first.healthIssues, ["hero-decode-timeout"]);
+  assert.equal(first.heroDecode.reused, false);
+  assert.equal(second.heroDecode.reused, true);
+  assert.equal(second.heroDecode.visibilityState, "hidden");
+  assert.equal(fixture.images.length, 1);
+  finish();
+  const settled = await fixture.run();
+  assert.equal(settled.healthy, true);
+  assert.equal(settled.heroDecode.status, "decoded");
+  const cached = await fixture.run();
+  assert.equal(cached.healthy, true);
+  assert.equal(cached.heroDecode.reused, true);
+  assert.equal(fixture.images.length, 1);
+});
+
+test("decode rejection after timeout is observed, and a subsequent probe retries the resource", async () => {
+  let reject;
+  const overrides = { decodeImpl: () => new Promise((_, fail) => { reject = fail; }) };
+  const fixture = probeFixture(overrides);
+  assert.equal((await fixture.run()).heroDecode.status, "pending");
+  reject(Object.assign(new Error("do not expose this image data"), { name: "EncodingError" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  overrides.decodeImpl = () => Promise.resolve();
+  const failed = await fixture.run();
+  assert.deepEqual(failed.healthIssues, ["hero-decode-failed"]);
+  assert.equal(failed.heroDecode.errorName, "EncodingError");
+  assert.equal(failed.heroDecode.reused, true, "a late failure is reported before another probe starts");
+  const retry = await fixture.run();
+  assert.equal(retry.healthy, true);
+  assert.equal(retry.heroDecode.reused, false);
+  assert.equal(fixture.images.length, 2);
+});
+
+test("a new hero and document invalidate the cache without stale completion changing the current image", async () => {
+  let finishOld;
+  const overrides = { decodeImpl: () => new Promise((resolve) => { finishOld = resolve; }) };
+  const fixture = probeFixture(overrides);
+  assert.equal((await fixture.run()).heroDecode.status, "pending");
+  overrides.hero = 'url("data:image/png;base64,BBBB")';
+  overrides.decodeImpl = () => Promise.resolve();
+  assert.equal((await fixture.run()).healthy, true);
+  finishOld();
+  const afterOld = await fixture.run();
+  assert.equal(afterOld.healthy, true);
+  assert.equal(afterOld.heroDecode.reused, true);
+  assert.equal(fixture.images.length, 2);
+  fixture.context.performance.timeOrigin = 9999;
+  assert.equal((await fixture.run()).heroDecode.reused, false);
+  fixture.context.document = { ...fixture.context.document };
+  assert.equal((await fixture.run()).heroDecode.reused, false);
+  assert.equal(fixture.images.length, 4);
+});
+
+test("theme, source and pause changes during decode cannot validate the old snapshot", async () => {
+  for (const change of ["theme-and-hero", "theme", "hero", "pause", "native"]) {
+    let finish;
+    const overrides = { decodeTimeoutMs: 1000, decodeImpl: () => new Promise((resolve) => { finish = resolve; }) };
+    const fixture = probeFixture(overrides);
+    const pending = fixture.run();
+    await new Promise((resolve) => setImmediate(resolve));
+    const dataset = fixture.context.document.documentElement.dataset;
+    if (change.includes("theme")) dataset.heigeCodexSkin = "second";
+    if (change.includes("hero")) overrides.hero = 'url("data:image/png;base64,BBBB")';
+    if (change === "pause") dataset.heigeCodexSkinPaused = "true";
+    if (change === "native") { delete dataset.heigeCodexSkin; overrides.styleText = ""; }
+    finish();
+    const result = await pending;
+    assert.equal(result.healthy, false, change);
+    assert.equal(result.ready, false, change);
+    assert.equal(result.themeId, dataset.heigeCodexSkin ?? null, "report the current selection");
+    assert.equal(result.paused, change === "pause" || change === "native", change);
+    assert.equal(result.heroDecode, null, "old decode must not be attributed to a new selection");
+    assert.deepEqual(result.healthIssues, ["main-not-ready"], change);
+    if (change === "theme-and-hero") {
+      overrides.decodeImpl = () => Promise.resolve();
+      const current = await fixture.run();
+      assert.equal(current.healthy, true);
+      assert.equal(current.themeId, "second");
+      assert.equal(current.heroDecode.reused, false);
+      assert.equal(fixture.images.length, 2);
+    }
+  }
+});
+
+test("structure and effective root background are checked again after decode", async () => {
+  for (const [mutation, issue] of [
+    [{ menuCount: 0 }, "menu-missing-or-duplicated"],
+    [{ styleCount: 2 }, "style-missing-or-duplicated"],
+    [{ styleText: "" }, "style-missing-or-duplicated"],
+    [{ rootBackground: "none" }, "hero-style-not-applied"],
+    [{ mainBackground: "rgb(255, 255, 255)" }, "main-surface-opaque"],
+    [{ noMain: true }, "main-not-ready"],
+  ]) {
+    let finish;
+    const overrides = { decodeTimeoutMs: 1000, decodeImpl: () => new Promise((resolve) => { finish = resolve; }) };
+    const fixture = probeFixture(overrides);
+    const pending = fixture.run();
+    await new Promise((resolve) => setImmediate(resolve));
+    Object.assign(overrides, mutation);
+    finish();
+    const result = await pending;
+    assert.equal(result.healthy, false, issue);
+    assert.equal(result.ready, issue !== "main-not-ready", issue);
+    assert.deepEqual(result.healthIssues, [issue]);
+  }
+  let finish;
+  const fixture = probeFixture({ decodeTimeoutMs: 1000, decodeImpl: () => new Promise((resolve) => { finish = resolve; }) });
+  const pending = fixture.run();
+  await new Promise((resolve) => setImmediate(resolve));
+  fixture.context.document.getElementById = () => ({});
+  finish();
+  const replacedRoot = await pending;
+  assert.equal(replacedRoot.healthy, false);
+  assert.equal(replacedRoot.ready, false);
+  assert.deepEqual(replacedRoot.healthIssues, ["main-not-ready"]);
+});
+
+test("decode diagnostics omit image data and arbitrary exception text or names", async () => {
+  const secret = "data:image/png;base64,private";
+  const result = await probe({ decode: "reject", error: Object.assign(new Error(secret), { name: secret }) });
+  assert.equal(result.heroDecode.errorName, "Error");
+  assert.equal(JSON.stringify(result).includes(secret), false);
+  assert.equal(JSON.stringify(result).includes(heroUrl), false);
+});
+
+test("structural damage remains actionable while image decoding is pending", async () => {
+  const result = await probe({ decode: "hang", menuCount: 0 });
+  assert.deepEqual(result.healthIssues, ["menu-missing-or-duplicated", "hero-decode-timeout"]);
+  assert.equal(result.healthy, false);
+  assert.equal(result.ready, true);
 });
 
 test("loading or non-main pages are not repair-ready", async () => {

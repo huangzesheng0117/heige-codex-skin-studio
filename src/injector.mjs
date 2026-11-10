@@ -227,12 +227,13 @@ async function inspectSkinDocument(styleId, menuId, decodeTimeoutMs) {
   const paused = html.dataset.heigeCodexSkinPaused === "true" || legacyNative;
   // New builds retain hidden history/swipe pages before the active main. A
   // background window may itself be hidden, but its active surface has bounds.
-  const main = [...document.querySelectorAll('main[data-app-shell-main-surface], main[data-heige-role="main-surface"], main[class*="MainContentSurface"], main.main-surface, .browser-main-surface')].find((node) => {
+  const findMain = () => [...document.querySelectorAll('main[data-app-shell-main-surface], main[data-heige-role="main-surface"], main[class*="MainContentSurface"], main.main-surface, .browser-main-surface')].find((node) => {
     const bounds = node.getBoundingClientRect();
     const style = getComputedStyle(node);
     return bounds.width > 0 && bounds.height > 0 && style.display !== "none"
       && style.visibility !== "hidden" && style.visibility !== "collapse";
   });
+  const main = findMain();
   const root = document.getElementById("root");
   const rect = main?.getBoundingClientRect();
   const ready = document.readyState !== "loading" && Boolean(root)
@@ -240,7 +241,7 @@ async function inspectSkinDocument(styleId, menuId, decodeTimeoutMs) {
   const state = {
     installed: styles.length > 0, menu: menus.length > 0, themeId, ready,
     documentId: performance.timeOrigin,
-    healthy: false, paused, healthIssues: [],
+    healthy: false, paused, healthIssues: [], heroDecode: null,
   };
   if (!ready) {
     state.healthIssues.push("main-not-ready");
@@ -250,32 +251,115 @@ async function inspectSkinDocument(styleId, menuId, decodeTimeoutMs) {
     state.healthy = true;
     return state;
   }
-  if (styles.length !== 1 || !styles[0]?.textContent.trim()) state.healthIssues.push("style-missing-or-duplicated");
-  if (menus.length !== 1) state.healthIssues.push("menu-missing-or-duplicated");
-  if (!themeId) state.healthIssues.push("theme-id-missing");
-
   const hero = getComputedStyle(html).getPropertyValue("--heige-hero").trim();
   const heroMatch = /^url\((?:"([^"]*)"|'([^']*)'|([^)]*))\)$/.exec(hero);
   const heroUrl = heroMatch?.slice(1).find((part) => part !== undefined)?.trim();
   if (!heroUrl?.startsWith("data:image/")) {
     state.healthIssues.push("hero-data-missing");
   } else {
-    if (!getComputedStyle(root).backgroundImage.includes(heroUrl)) state.healthIssues.push("hero-style-not-applied");
+    // A background renderer can defer decode completion. Keep one probe for
+    // this document and image so later checks can observe its eventual result
+    // instead of starting the same work again after every bounded wait.
+    const cacheKey = Symbol.for("heige.codex.skin.heroProbe.v1");
+    const now = () => typeof performance.now === "function" ? performance.now() : Date.now();
+    let probe = globalThis[cacheKey];
+    const reused = Boolean(probe && probe.document === document
+      && probe.documentId === state.documentId && probe.url === heroUrl
+      && (probe.status !== "failed" || !probe.failureReported));
+    if (!reused) {
+      probe = {
+        document, documentId: state.documentId, url: heroUrl, image: null,
+        status: "pending", reason: null, errorName: null, failureReported: false,
+        startedAt: now(), endedAt: null, completion: null,
+      };
+      globalThis[cacheKey] = probe;
+      const current = probe;
+      let complete;
+      current.completion = new Promise((resolve) => { complete = resolve; });
+      const settle = (status, reason = null, error = null) => {
+        if (current.status !== "pending") return;
+        current.status = status;
+        current.reason = reason;
+        current.endedAt = now();
+        // Error messages and arbitrary names can contain the full data URL.
+        const standardNames = ["Error", "TypeError", "RangeError", "SyntaxError", "EncodingError",
+          "AbortError", "InvalidStateError", "NotSupportedError", "SecurityError", "NetworkError", "TimeoutError"];
+        current.errorName = error ? standardNames.includes(error.name) ? error.name : "Error" : null;
+        if (current.image) current.image.onerror = null;
+        complete();
+      };
+      try {
+        const image = new Image();
+        current.image = image;
+        image.onerror = () => settle("failed", "load-error");
+        image.src = heroUrl;
+        Promise.resolve().then(() => image.decode()).then(() => {
+          if (!image.naturalWidth || !image.naturalHeight) settle("failed", "empty-image");
+          else settle("decoded");
+        }, (error) => settle("failed", image.complete && (!image.naturalWidth || !image.naturalHeight)
+          ? "load-error" : "decode-error", error));
+      } catch (error) {
+        settle("failed", "decode-error", error);
+      }
+    }
     let timer;
     try {
-      const image = new Image();
-      image.src = heroUrl;
-      await Promise.race([
-        image.decode(),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("decode-timeout")), decodeTimeoutMs); }),
-      ]);
-      if (!image.naturalWidth || !image.naturalHeight) throw new Error("empty-image");
-    } catch {
-      state.healthIssues.push("hero-decode-failed");
+      if (probe.status === "pending") {
+        await Promise.race([
+          probe.completion,
+          new Promise((resolve) => { timer = setTimeout(resolve, decodeTimeoutMs); }),
+        ]);
+      }
     } finally {
       clearTimeout(timer);
     }
+    state.heroDecode = {
+      status: probe.status, reason: probe.status === "pending" ? "timeout" : probe.reason,
+      elapsedMs: Math.round(Math.max(0, (probe.endedAt ?? now()) - probe.startedAt)),
+      complete: probe.image?.complete === true,
+      naturalWidth: probe.image?.naturalWidth ?? 0, naturalHeight: probe.image?.naturalHeight ?? 0,
+      visibilityState: document.visibilityState ?? "unknown", reused, errorName: probe.errorName,
+    };
+    if (probe.status === "pending") state.healthIssues.push("hero-decode-timeout");
+    else if (probe.status === "failed") {
+      state.healthIssues.push(probe.reason === "load-error" ? "hero-load-failed" : "hero-decode-failed");
+      // Preserve a failure that arrived after a previous bounded wait until
+      // one status call has reported it; the following probe may retry.
+      probe.failureReported = true;
+    }
   }
+  // Decoding yields to the renderer. Theme selection, pause and DOM replacement
+  // during that wait invalidate the old snapshot, even if its image decoded.
+  const currentHtml = document.documentElement;
+  const currentRoot = document.getElementById("root");
+  const currentStyles = document.querySelectorAll("#" + styleId);
+  const currentMenus = document.querySelectorAll("#" + menuId);
+  const currentThemeId = currentHtml.dataset.heigeCodexSkin ?? null;
+  const currentNative = !currentThemeId && currentStyles.length === 1 && currentMenus.length === 1
+    && !currentStyles[0].textContent.trim();
+  const currentPaused = currentHtml.dataset.heigeCodexSkinPaused === "true" || currentNative;
+  const currentHero = getComputedStyle(currentHtml).getPropertyValue("--heige-hero").trim();
+  state.installed = currentStyles.length > 0;
+  state.menu = currentMenus.length > 0;
+  state.themeId = currentThemeId;
+  state.paused = currentPaused;
+  if (currentHtml !== html || currentRoot !== root || findMain() !== main
+    || document.readyState === "loading" || currentThemeId !== themeId
+    || currentPaused !== paused || currentHero !== hero) {
+    state.ready = false;
+    state.healthIssues = ["main-not-ready"];
+    state.heroDecode = null;
+    return state;
+  }
+  const imageIssues = state.healthIssues;
+  state.healthIssues = [];
+  if (currentStyles.length !== 1 || !currentStyles[0]?.textContent.trim()) state.healthIssues.push("style-missing-or-duplicated");
+  if (currentMenus.length !== 1) state.healthIssues.push("menu-missing-or-duplicated");
+  if (!currentThemeId) state.healthIssues.push("theme-id-missing");
+  if (heroUrl?.startsWith("data:image/") && !getComputedStyle(currentRoot).backgroundImage.includes(heroUrl)) {
+    state.healthIssues.push("hero-style-not-applied");
+  }
+  state.healthIssues.push(...imageIssues);
   const background = getComputedStyle(main).backgroundColor;
   const alphaMatch = /\/\s*([\d.]+)(%)?\s*\)$/.exec(background)
     ?? /^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)(%)?\s*\)$/.exec(background);

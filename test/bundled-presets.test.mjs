@@ -32,7 +32,7 @@ test("every bundled preset validates and ships a real hero", async () => {
   }
 });
 
-test("ships the four bundled presets in their explicit menu order", async () => {
+test("ships the four renamed presets in their explicit menu order", async () => {
   const expected = new Map([
     ["madoka-after-school-2k", "见泷原放课后"],
     ["madoka-notebook", "叛逆的物语"],

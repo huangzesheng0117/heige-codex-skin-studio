@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "lib\startup-registration.ps1")
 $stateRoot = Join-Path $env:APPDATA "HeiGeCodexSkinStudio"
 $pidPath = Join-Path $stateRoot "auto-load.pid"
 $supervisorPidPath = Join-Path $stateRoot "auto-load-supervisor.pid"
@@ -18,6 +19,10 @@ if (Test-Path -LiteralPath $startupShortcut) {
 }
 
 New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
+# Disable future triggers without stopping a running scheduled task. Its job
+# may contain ChatGPT launched at logon, which must stay under user control.
+Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue |
+    Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
 Set-Content -LiteralPath $disabledPath -Value "disable" -Encoding ASCII
 Set-Content -LiteralPath $stopPath -Value "disable" -Encoding ASCII
 for ($i = 0; $i -lt 100; $i++) {
@@ -28,10 +33,12 @@ for ($i = 0; $i -lt 100; $i++) {
     Start-Sleep -Milliseconds 100
 }
 
-Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue |
-    Stop-ScheduledTask -ErrorAction SilentlyContinue
-Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue |
-    Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+$registeredTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+if ($registeredTask -and $registeredTask.State -eq 'Running') {
+    Write-Warning 'The theme logon task is still exiting naturally; future triggers are disabled. No app/task process was force-stopped.'
+}
+# Keep the disabled registration. Unregistering a task that just changed state
+# is unnecessary and could affect descendants launched under its job.
 
 foreach ($processPidPath in @($pidPath, $supervisorPidPath)) {
     if (Test-Path -LiteralPath $processPidPath) {
@@ -52,6 +59,11 @@ if (
     Write-Warning "The stop markers were kept because an automatic-loader process is still running."
 }
 if (Test-Path -LiteralPath $deferPath) { Remove-Item -LiteralPath $deferPath -Force }
+$nativeRestore = Restore-CodexNativeStartup -StateRoot $stateRoot
+$studioRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$desktopMigration = Remove-LegacyThemeDesktopShortcut -StudioRoot $studioRoot -PowerShellPath (Get-Process -Id $PID).Path
+Write-Host "Native startup: $($nativeRestore.Status); backup: $($nativeRestore.BackupPath)"
+Write-Host "Legacy desktop launcher migration: $($desktopMigration.Status)"
 
 Write-Host "Automatic theme loading is disabled."
 Write-Host "The current Codex appearance is unchanged until Codex restarts or the skin is paused."

@@ -1,14 +1,12 @@
 # Pure policy functions: no filesystem, process or network side effects.
 function New-AutoLoadPolicy {
+    # Explicit maintenance protection remains compatible with older callers.
     param([string]$ProtectedAppKey = '')
-    $protected = [System.Collections.Generic.HashSet[string]]::new()
-    if ($ProtectedAppKey) { [void]$protected.Add($ProtectedAppKey) }
     @{
         AppKey = ''; FirstSeen = [DateTime]::MinValue; CdpFailures = 0
         Failures = 0; NextRetry = [DateTime]::MinValue
         NextHealth = [DateTime]::MinValue; ManualNotified = $false
-        Protected = $protected
-        Relaunches = [System.Collections.Generic.Queue[DateTime]]::new()
+        ProtectedAppKey = $ProtectedAppKey
         Injections = [System.Collections.Generic.Queue[DateTime]]::new()
         BudgetReports = @{}
         BudgetReport = $false; BudgetRetryAt = [DateTime]::MinValue
@@ -18,7 +16,7 @@ function New-AutoLoadPolicy {
 function Get-AutoLoadAction {
     param(
         [hashtable]$State, [DateTime]$Now, [string]$AppKey,
-        [bool]$CdpReady, [bool]$HasDebugPort,
+        [bool]$CdpReady, [bool]$HasDebugPort, [bool]$CanRecover = $false,
         [int]$HealthSeconds = 15, [int]$StartupGraceSeconds = 15,
         [int]$RequiredFailures = 3
     )
@@ -30,7 +28,6 @@ function Get-AutoLoadAction {
         $State.NextHealth = [DateTime]::MinValue
         # Retry budgets and failure backoff survive process/renderer replacement.
     }
-    if ($AppKey -and ($CdpReady -or $HasDebugPort)) { [void]$State.Protected.Add($AppKey) }
     if ($CdpReady) {
         $State.CdpFailures = 0
         if ($Now -lt $State.NextRetry -or $Now -lt $State.NextHealth) { return 'wait' }
@@ -41,12 +38,11 @@ function Get-AutoLoadAction {
     if (-not $AppKey -or $Now -lt $State.NextRetry -or
         $State.CdpFailures -lt $RequiredFailures -or
         ($Now - $State.FirstSeen).TotalSeconds -lt $StartupGraceSeconds) { return 'wait' }
-    if ($State.Protected.Contains($AppKey)) {
-        if ($State.ManualNotified) { return 'wait' }
-        $State.ManualNotified = $true
-        return 'manual'
-    }
-    return 'relaunch'
+    # A separate persisted policy must authorize the exact fresh process.
+    if ($CanRecover -and -not $HasDebugPort -and $State.ProtectedAppKey -ne $AppKey) { return 'recover' }
+    if ($State.ManualNotified) { return 'wait' }
+    $State.ManualNotified = $true
+    return 'manual'
 }
 
 function Register-AutoLoadFailure {
@@ -68,12 +64,11 @@ function Reset-AutoLoadFailures {
 function Request-AutoLoadRepair {
     param(
         [hashtable]$State, [DateTime]$Now,
-        [ValidateSet('relaunch', 'inject')][string]$Kind,
+        [ValidateSet('inject')][string]$Kind,
         [int]$Maximum = 3, [int]$WindowSeconds = 300
     )
     # Do not let PowerShell enumerate an empty queue into $null.
     $history = $State.Injections
-    if ($Kind -eq 'relaunch') { $history = $State.Relaunches }
     $State.BudgetReport = $false
     while ($history.Count -gt 0 -and ($Now - $history.Peek()).TotalSeconds -ge $WindowSeconds) {
         [void]$history.Dequeue()
@@ -95,6 +90,15 @@ function Request-AutoLoadRepair {
 function New-ThemeChoiceMemory {
     param([string]$DefaultTheme)
     @{ Selected = @{}; Paused = @{}; LastTheme = $DefaultTheme; AllPaused = $false }
+}
+
+function Test-ThemeDecodePending {
+    param($Entry)
+    $issues = @($Entry.healthIssues | Where-Object { $_ })
+    # A decode deadline is inconclusive, not evidence that reinjection helps.
+    # Any other issue must still reach the normal bounded repair path.
+    return ($Entry.ready -and -not $Entry.healthy -and $issues.Count -gt 0 -and
+        @($issues | Where-Object { $_ -ne 'hero-decode-timeout' }).Count -eq 0)
 }
 
 function Get-ThemeRepairPlan {
@@ -119,6 +123,8 @@ function Get-ThemeRepairPlan {
         [pscustomobject]@{
             TargetId = $entry.targetId; Theme = $selected
             Ready = [bool]$entry.ready; Issues = @($entry.healthIssues)
+            DocumentId = $entry.documentId; Decode = $entry.heroDecode
+            Pending = Test-ThemeDecodePending -Entry $entry
         }
     }
 }

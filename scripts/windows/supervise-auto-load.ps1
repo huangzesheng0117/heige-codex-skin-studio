@@ -1,7 +1,8 @@
 param(
     [ValidatePattern("^[a-z0-9][a-z0-9-]*$")][string]$Theme = "madoka-notebook",
     [ValidateRange(1024, 65535)][int]$Port = 9341,
-    [ValidateRange(1, 60)][int]$RestartDelaySeconds = 5
+    [ValidateRange(1, 60)][int]$RestartDelaySeconds = 5,
+    [switch]$LaunchOnStart
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,6 +28,41 @@ function Write-SupervisorLog {
     }
 }
 
+function Invoke-SupervisorWatcher {
+    & $powershell `
+        -NoProfile `
+        -ExecutionPolicy Bypass `
+        -WindowStyle Hidden `
+        -File $watcher `
+        -Theme $Theme `
+        -Port $Port |
+        ForEach-Object { Write-SupervisorLog "WATCHER OUTPUT $_" }
+    return $LASTEXITCODE
+}
+
+function Invoke-SupervisorLoop {
+    param([switch]$LaunchOnStart)
+
+    # Keep the old argument compatible, but never proactively start the app.
+    # The user starts ChatGPT from its official Windows entry point.
+    Write-SupervisorLog 'BOOT observer only; waiting for the official ChatGPT entry point. Legacy LaunchOnStart is ignored.'
+
+    while (-not (Test-Path -LiteralPath $disabledPath)) {
+        try {
+            $watcherExitCode = Invoke-SupervisorWatcher
+        } catch {
+            $watcherExitCode = 'exception'
+            Write-SupervisorLog "SUPERVISOR watcher invocation failed: $($_.Exception.Message)"
+        }
+        if (Test-Path -LiteralPath $disabledPath) { break }
+        Write-SupervisorLog (
+            "SUPERVISOR watcher exited code=$watcherExitCode; " +
+            "restarting in ${RestartDelaySeconds}s."
+        )
+        Start-Sleep -Seconds $RestartDelaySeconds
+    }
+}
+
 $createdNew = $false
 $mutex = [System.Threading.Mutex]::new($true, $mutexName, [ref]$createdNew)
 if (-not $createdNew) {
@@ -37,28 +73,12 @@ if (-not $createdNew) {
 
 try {
     Set-Content -LiteralPath $pidPath -Value $PID -Encoding ASCII
-    Write-SupervisorLog "SUPERVISOR started pid=$PID theme=$Theme port=$Port."
+    Write-SupervisorLog "SUPERVISOR started pid=$PID theme=$Theme port=$Port launchOnStart=$LaunchOnStart."
     if (-not [string]::IsNullOrWhiteSpace($ignoredCodexCliOverride)) {
         Write-SupervisorLog "RUNTIME bundled Codex enforced; inherited CODEX_CLI_PATH was ignored for supervisor descendants."
     }
 
-    while (-not (Test-Path -LiteralPath $disabledPath)) {
-        & $powershell `
-            -NoProfile `
-            -ExecutionPolicy Bypass `
-            -WindowStyle Hidden `
-            -File $watcher `
-            -Theme $Theme `
-            -Port $Port
-        $watcherExitCode = $LASTEXITCODE
-
-        if (Test-Path -LiteralPath $disabledPath) { break }
-        Write-SupervisorLog (
-            "SUPERVISOR watcher exited code=$watcherExitCode; " +
-            "restarting in ${RestartDelaySeconds}s."
-        )
-        Start-Sleep -Seconds $RestartDelaySeconds
-    }
+    Invoke-SupervisorLoop -LaunchOnStart:$LaunchOnStart
 } finally {
     Write-SupervisorLog "SUPERVISOR stopped pid=$PID."
     if (Test-Path -LiteralPath $pidPath) {

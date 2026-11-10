@@ -53,7 +53,7 @@ test("manual apply never closes an already-running app by default", { skip: !win
   const result = launchScenario();
   assert.equal(result.closes, 0);
   assert.equal(result.starts, 0);
-  assert.match(result.error, /Restart it manually/);
+  assert.match(result.error, /Completely quit it manually, then reopen the official ChatGPT app/);
 });
 
 test("an existing debug-enabled app is never restarted after an endpoint timeout", { skip: !windows }, () => {
@@ -110,7 +110,7 @@ test("a closed app can be launched with CDP without restart authority", { skip: 
   assert.equal(result.starts, 1);
 });
 
-async function applyScenario({ applyExitCode = 0, states, flags = "", envPort = "" }) {
+async function applyScenario({ applyExitCode = 0, states, flags = "", envPort = "", verificationTimeout = 0.2 }) {
   const root = await mkdtemp(join(tmpdir(), "heige-launch-test-"));
   const dir = join(root, "scripts", "windows");
   await mkdir(join(dir, "lib"), { recursive: true });
@@ -138,7 +138,10 @@ async function applyScenario({ applyExitCode = 0, states, flags = "", envPort = 
     "  } else {",
     "    $index=[Math]::Min($global:statusCalls,$global:scenario.states.Count-1)",
     "    $global:statusCalls++",
-    "    [pscustomobject]@{ExitCode=0;Output=(ConvertTo-Json -InputObject @($global:scenario.states[$index]) -Compress);Error=''}",
+    "    $state=$global:scenario.states[$index]",
+    "    if($state.PSObject.Properties.Name -contains 'probeError'){throw [TimeoutException]::new($state.probeError)}",
+    "    if($state.PSObject.Properties.Name -contains 'probeDelayMilliseconds'){[Threading.Thread]::Sleep([int]$state.probeDelayMilliseconds);$state=$state.probeState}",
+    "    [pscustomobject]@{ExitCode=0;Output=(ConvertTo-Json -InputObject @($state) -Compress);Error=''}",
     "  }",
     "}",
   ].join("\n");
@@ -146,7 +149,7 @@ async function applyScenario({ applyExitCode = 0, states, flags = "", envPort = 
   return runPowerShell([
     "$env:HEIGE_CODEX_SKIN_PORT=" + psQuote(envPort),
     "$message=$null",
-    "try { & " + psQuote(join(dir, "apply.ps1")) + " -Theme demo -VerificationTimeoutSeconds 0.08 " + flags + " }",
+    "try { & " + psQuote(join(dir, "apply.ps1")) + " -Theme demo -VerificationTimeoutSeconds " + verificationTimeout + " " + flags + " }",
     "catch { $message=$_.Exception.Message }",
     "'RESULT_JSON:' + ([pscustomobject]@{ error=$message; commands=@($global:commands); statusCalls=$global:statusCalls; port=$global:forwardedPort; restart=$global:forwardedRestart } | ConvertTo-Json -Compress)",
   ].join("\n"));
@@ -183,6 +186,63 @@ test("one healthy main window cannot hide another unhealthy main window", { skip
   assert.equal(result.port, 9457);
   assert.equal(result.restart, false);
   assert.match(result.error, /verification did not succeed/);
+  assert.doesNotMatch(result.output, /皮肤已应用/);
+});
+
+const decodePending = () => ({
+  ...healthy(), healthy: false, healthIssues: ["hero-decode-timeout"],
+  heroDecode: { status: "pending", reason: "timeout", elapsedMs: 1500, complete: false,
+    naturalWidth: 0, naturalHeight: 0, visibilityState: "visible", reused: true },
+});
+
+test("decode waiting remains unverified and survives the final short-budget probe timeout", { skip: !windows }, async () => {
+  const result = await applyScenario({
+    states: [[decodePending()], { probeError: "Theme CLI timed out after 0.01 seconds" }],
+  });
+  assert.match(result.error, /Waiting for image decoding confirmation/);
+  assert.match(result.error, /hero-decode-timeout/);
+  assert.match(result.error, /"heroDecode":\{"status":"pending","reason":"timeout"/);
+  assert.match(result.error, /Last status probe error \(separate from renderer health\): Theme CLI timed out/);
+  assert.equal(result.commands.filter((command) => command === "apply").length, 1);
+  assert.doesNotMatch(result.output, /皮肤已应用/);
+});
+
+test("real image failures retain their last diagnostics after a transport timeout", { skip: !windows }, async () => {
+  const result = await applyScenario({ states: [[{
+    ...healthy(), healthy: false, healthIssues: ["hero-load-failed", "hero-decode-timeout"],
+    heroDecode: { status: "failed", reason: "load-error", complete: true, naturalWidth: 0, naturalHeight: 0 },
+  }], { probeError: "status helper deadline exceeded" }] });
+  assert.match(result.error, /health checks reported problems/);
+  assert.match(result.error, /hero-load-failed/);
+  assert.match(result.error, /"status":"failed","reason":"load-error"/);
+  assert.match(result.error, /status helper deadline exceeded/);
+  assert.doesNotMatch(result.error, /image failure has not been established/);
+  assert.doesNotMatch(result.output, /皮肤已应用/);
+});
+
+test("a pending decode can settle into two healthy observations without another injection", { skip: !windows }, async () => {
+  const result = await applyScenario({ states: [[decodePending()], [healthy()], [healthy()]] });
+  assert.equal(result.error, null);
+  assert.equal(result.statusCalls, 3);
+  assert.equal(result.commands.filter((command) => command === "apply").length, 1);
+  assert.match(result.output, /皮肤已应用并通过主窗口健康校验/);
+});
+
+test("one healthy observation followed by transport failure cannot report success", { skip: !windows }, async () => {
+  const result = await applyScenario({ states: [[healthy()], { probeError: "status helper deadline exceeded" }] });
+  assert.match(result.error, /Waiting for a second stable main-renderer observation/);
+  assert.match(result.error, /"healthy":true/);
+  assert.match(result.error, /status helper deadline exceeded/);
+  assert.doesNotMatch(result.output, /皮肤已应用/);
+});
+
+test("a second healthy result arriving after the verification deadline cannot report success", { skip: !windows }, async () => {
+  const result = await applyScenario({
+    states: [[healthy()], { probeDelayMilliseconds: 250, probeState: [healthy()] }],
+    verificationTimeout: 0.15,
+  });
+  assert.match(result.error, /Second healthy observation arrived after the verification deadline/);
+  assert.equal(result.statusCalls, 2);
   assert.doesNotMatch(result.output, /皮肤已应用/);
 });
 

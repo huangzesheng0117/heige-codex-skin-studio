@@ -260,7 +260,7 @@ function Start-CodexWithCdp {
             throw "Codex debug endpoint is not ready on port $Port; the existing app was left running. Retry later or restart ChatGPT manually."
         }
         if (-not $AllowRestart) {
-            throw "ChatGPT is already running without port $Port. Restart it manually using the theme launcher; no app process was closed."
+            throw "ChatGPT is already running without port $Port. Completely quit it manually, then reopen the official ChatGPT app with automatic theme loading enabled; no app process was closed."
         }
         # The endpoint may have become ready during discovery.
         if (Test-Cdp -Port $Port) { return }
