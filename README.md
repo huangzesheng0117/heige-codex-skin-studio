@@ -43,7 +43,7 @@ Set-Location ".\heige-codex-skin-studio"
 
 更详细的新电脑流程见 [新电脑安装说明](docs/NEW_PC_INSTALL.md)。
 
-2026 年 11 月 6 日的启动、健康检查与安装兼容修复已包含在 [Windows 四主题修复版 v1.1.0](https://github.com/huangzesheng0117/heige-codex-skin-studio/releases/tag/custom-themes-v1.1.0) 中。当前 `main` 另含 11 月 7–9 日完成的官方唯一入口恢复、更新后冷启动与开机隐藏窗口识别、图片解码超时分类及避免重复注入等改进；既有 v1.1.0 附件尚未包含这些后续修复。需要这些改进时，请使用上面的仓库 ZIP 或 Git 克隆方式安装。
+[Windows 四主题启动修复版 v1.1.1](https://github.com/huangzesheng0117/heige-codex-skin-studio/releases/tag/custom-themes-v1.1.1) 的 ZIP 与 `.skill` 安装包包含 11 月 7–9 日完成的官方唯一入口恢复、更新后冷启动与开机隐藏窗口识别、图片解码超时分类及避免重复注入等修复，以及本地验证过的三张背景图更新。新电脑可直接使用 v1.1.1 安装包；旧 v1.1.0 附件保留供回退，不含这些后续修复。
 
 ## 当前 4 套主题
 
