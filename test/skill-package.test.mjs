@@ -94,6 +94,8 @@ test("packages and installs a self-contained Windows distribution", {
     "scripts/windows/apply.bat",
     "scripts/windows/install.ps1",
     "scripts/windows/lib/common.ps1",
+    "scripts/windows/set-desktop-proxy.ps1",
+    "scripts/windows/lib/desktop-proxy.ps1",
     "scripts/windows/lib/auto-load-policy.ps1",
     "scripts/windows/lib/visual-acceptance.ps1",
     "scripts/windows/lib/read-margin-colors.ps1",

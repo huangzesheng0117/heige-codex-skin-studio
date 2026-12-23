@@ -62,6 +62,27 @@ function Get-NodeRuntime {
     throw "未找到 Node.js 运行时：Codex 自带 Node 不在预期位置，系统 PATH 里也没有 node。请安装 Node.js 后重试。"
 }
 
+function Get-DesktopProxyPreferencePath {
+    Join-Path $env:APPDATA 'HeiGeCodexSkinStudio\desktop-proxy.provider'
+}
+
+function Get-DesktopProxyProvider {
+    try {
+        $file = [IO.FileInfo]::new((Get-DesktopProxyPreferencePath))
+        if (-not $file.Exists -or $file.Length -gt 16 -or
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        $value = [IO.File]::ReadAllText($file.FullName)
+        if ($value -cin @('FlyClash', 'Diodos')) { return $value }
+    } catch { return }
+}
+
+function Start-DesktopWithProxy {
+    param($Package, [string]$LaunchArguments, [string]$Provider)
+    . (Join-Path $PSScriptRoot 'desktop-proxy.ps1')
+    $info = New-HeiGeChatGptStartInfo -Package $Package -LaunchArguments $LaunchArguments -Provider $Provider
+    if ($null -ne $info) { return [Diagnostics.Process]::Start($info) }
+}
+
 function Start-PackagedCodex {
     param(
         [Parameter(Mandatory = $true)]$Package,
@@ -113,6 +134,22 @@ namespace HeiGeCodexSkin {
 
     $appUserModelId = "$($Package.PackageFamilyName)!App"
     $arguments = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$Port"
+    # Only an explicit opt-in can change the environment of a new MSIX launch.
+    $provider = Get-DesktopProxyProvider
+    if ($provider) {
+        $child = $null
+        $reason = 'conditions-not-met'
+        try {
+            $child = Start-DesktopWithProxy -Package $Package -LaunchArguments $arguments -Provider $provider
+        } catch { $reason = $_.Exception.GetType().Name }
+        if ($null -ne $child) {
+            # Never activate a second time once the alias started a process.
+            try { Write-Output "$provider official alias started pid=$($child.Id) env=process-only" }
+            finally { $child.Dispose() }
+            return
+        }
+        Write-Output "$provider using original activation reason=$reason"
+    }
     [void][HeiGeCodexSkin.AppActivator]::Activate($appUserModelId, $arguments)
 }
 

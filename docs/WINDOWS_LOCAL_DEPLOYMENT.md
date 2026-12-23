@@ -151,6 +151,33 @@ ChatGPT 不会连带终止自动加载器。
 
 若首次等待达到 90 秒而基础背景仍在，监视器将保留它并继续检查。日志 `BASE wait` 的 `waiting-root` 表示尚无可绘制的页面根节点，`eligible` 表示可以加载基础样式，`active` 表示基础样式已存在。单独等待基础阶段时约每 5 秒复查一次，实际时刻还受轮询间隔影响。页面重建后可按窗口补载，不触发额外重开。客户端尚未创建页面或本机端口不可用时，程序只能等待。
 
+### 桌面代理兼容
+
+默认关闭。此选项供已启用 Windows 本地代理、且需要让桌面端的 Node 网络请求使用该代理的用户使用。四套主题的本地加载和断网恢复均独立于此选项。
+
+安装当前主分支后，可在 PowerShell 中查看设置。命令只管理当前用户的偏好，不会启动或重启应用。
+
+```powershell
+$proxyTool = Join-Path $env:USERPROFILE '.codex\heige-codex-skin-studio\scripts\windows\set-desktop-proxy.ps1'
+& $proxyTool -Mode Status
+```
+
+根据实际使用的服务，从下表选择一条命令。
+
+| 目的 | 命令 |
+| --- | --- |
+| 只接受 FlyClash | `& $proxyTool -Mode FlyClash` |
+| 只接受 Diodos | `& $proxyTool -Mode Diodos` |
+| 关闭兼容并删除偏好 | `& $proxyTool -Mode Disable` |
+
+偏好文件 `%APPDATA%\HeiGeCodexSkinStudio\desktop-proxy.provider` 仅保存服务名称，重装主题时保留。状态命令只表示所选服务。变更从下次主题程序需要启动官方 MSIX 客户端时生效。照常使用官方 ChatGPT 入口即可，无需额外快捷方式。已经运行的进程保留原有环境。
+
+启用时，程序从 Windows 的手动代理设置中读取单一 IPv4 回环地址和端口，检查独占该监听地址的 Mihomo 进程是否属于所选的运行中服务，并核对 Microsoft Store 应用包、清单和官方应用执行别名。它仅在检查通过后为新进程及其子进程传入 `HTTPS_PROXY`、`NO_PROXY`、`NODE_USE_ENV_PROXY`。这些变量可能影响子进程的 HTTPS 请求，程序不会修改系统代理、用户环境变量或监视器的环境。
+
+程序保留回环地址和链路本地地址的直连规则，并转换已识别的私有 IPv4 网段例外。`<local>` 不会完整映射到所有无域名后缀的主机名，依赖这类主机名直连时请保持关闭。若已有代理环境变量、存在 PAC 地址、例外列表有未知规则、服务未就绪或官方别名校验失败，程序沿用原生激活流程。两种服务不会自动互相替代。
+
+监视器重开应用时，日志中的 `env=process-only` 表示已按选项启动，`using original activation` 表示已回退。两者都不表示外网连接已通过验证。
+
 ### 启动与恢复
 
 - 官方新启动且未启用端口的会话，由监视器与退出辅助程序共用原生主窗口判定，再预检查 GUI 与 Restart Manager 就绪状态，才可正常退出并带主题端口重开一次。
