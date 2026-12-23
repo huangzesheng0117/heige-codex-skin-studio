@@ -113,4 +113,8 @@ $pending.ready = $true; $pending.paused = $true
 Assert-Equal @(Get-ThemeRepairPlan $memory @($pending)).Count 0 'native pause intention still wins over diagnostics'
 $pending.paused = $false; $pending.healthy = $true; $pending.healthIssues = @()
 Assert-Equal @(Get-ThemeRepairPlan $memory @($pending)).Count 0 'later verified health clears the pending plan'
+$s = New-AutoLoadPolicy
+foreach ($i in 1..3) { Assert-Equal (Request-AutoLoadRepair -State $s -Now $script:epoch -Kind base) $true 'base budget' }
+Assert-Equal (Request-AutoLoadRepair -State $s -Now $script:epoch -Kind base) $false 'base paint storm is limited'
+Assert-Equal (Request-AutoLoadRepair -State $s -Now $script:epoch -Kind inject) $true 'base paints never exhaust the full repair budget'
 [pscustomobject]@{ passed = $script:passed } | ConvertTo-Json -Compress

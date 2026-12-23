@@ -8,6 +8,7 @@ import { applySkin, removeSkin, skinStatus } from "./injector.mjs";
 import { CUSTOM_THEME_ID } from "./skin-menu.mjs";
 import { loadTheme } from "./theme-schema.mjs";
 import { createSingleImageTheme, listThemes } from "./theme-store.mjs";
+import { verifyVisual } from "./visual-compat.mjs";
 
 const sourceRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -41,6 +42,7 @@ function defaults(overrides) {
     applySkin,
     removeSkin,
     skinStatus,
+    verifyVisual,
     ...overrides,
   };
 }
@@ -53,7 +55,7 @@ export async function runCli(argv, overrides = {}) {
 
   if (command === "help") {
     return {
-      commands: ["list", "create --image PATH --name NAME", "apply [--theme ID] [--port 9341] [--target TARGET_ID]", "pause", "status", "doctor"],
+      commands: ["list", "create --image PATH --name NAME", "apply [--theme ID] [--port 9341] [--target TARGET_ID]", "pause", "status", "verify-visual --target ID --theme ID --document ID --owner PID:FILETIME:HWND [--page home|chat|unknown]", "doctor"],
     };
   }
   if (command === "list") return deps.listThemes({ roots });
@@ -63,12 +65,18 @@ export async function runCli(argv, overrides = {}) {
     return deps.createSingleImageTheme({ imagePath: args.image, name: args.name, storeRoot: deps.userThemesRoot });
   }
   if (command === "apply") {
+    if (args.stage !== undefined && (args.stage !== "base" || !args.target)) {
+      throw new Error("--stage base requires --target");
+    }
     const themeId = args.theme ?? DEFAULT_THEME_ID;
     const selectedThemeId = themeId === CUSTOM_THEME_ID ? DEFAULT_THEME_ID : themeId;
     const themes = await deps.listThemes({ roots });
     const selected = themes.find((theme) => theme.id === selectedThemeId);
     if (!selected) throw new Error(`找不到主题：${themeId}`);
     const loadedTheme = await deps.loadTheme(selected.path);
+    if (args.stage === "base") {
+      return deps.applySkin({ loadedTheme, activeThemeId: themeId, targetId: args.target, port: portFrom(args.port), baseOnly: true });
+    }
     const menuThemes = [];
     for (const theme of themes) {
       if (theme.id === selectedThemeId) {
@@ -87,6 +95,17 @@ export async function runCli(argv, overrides = {}) {
     return deps.removeSkin({ port: portFrom(args.port) });
   }
   if (command === "status") return deps.skinStatus({ port: portFrom(args.port) });
+  if (command === "verify-visual") {
+    if (!args.target || !args.theme || !Number.isFinite(Number(args.document)) || !(Number(args.document) > 0)) {
+      throw new Error("verify-visual 需要有效的 --target、--theme 和 --document");
+    }
+    if (args.page && !["home", "chat", "unknown"].includes(args.page)) throw new Error("无效的 --page");
+    if (args.owner !== undefined && !/^[1-9]\d{0,9}:[1-9]\d{0,18}:[1-9]\d{0,18}$/.test(args.owner)) {
+      throw new Error("--owner requires PID:FILETIME:HWND");
+    }
+    return deps.verifyVisual({ port: portFrom(args.port), targetId: args.target, themeId: args.theme,
+      documentId: Number(args.document), pageKind: args.page, ...(args.owner && { owner: args.owner }) });
+  }
   if (command === "doctor") {
     const discovery = await (deps.discoverCodex ?? discoverCodex)();
     return { ...discovery, cdpPort: DEFAULT_CDP_PORT };

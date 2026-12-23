@@ -12,5 +12,5 @@ for (const shell of ["powershell.exe", "pwsh.exe"]) test(`watcher CLI wrappers e
   ], { encoding: "utf8", timeout: 15_000 });
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(JSON.parse(result.stdout).passed, 36);
+  assert.equal(JSON.parse(result.stdout).passed, 63);
 });

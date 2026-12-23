@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\common.ps1')
 . (Join-Path $PSScriptRoot 'lib\auto-load-policy.ps1')
+. (Join-Path $PSScriptRoot 'lib\visual-acceptance.ps1')
 . (Join-Path $PSScriptRoot 'lib\fresh-start-policy.ps1')
 . (Join-Path $PSScriptRoot 'lib\graceful-exit.ps1')
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -24,6 +25,7 @@ $pidPath = Join-Path $stateRoot 'auto-load.pid'
 $stopPath = Join-Path $stateRoot 'auto-load.stop'
 $deferPath = Join-Path $stateRoot 'auto-load.defer-pids'
 $recoveryPath = Join-Path $stateRoot 'auto-load.recovery.json'
+$layoutHistoryPath = Join-Path $stateRoot 'auto-load.layout-history'
 $disabledPath = Join-Path $stateRoot 'auto-load.disabled'
 $script:helperPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $script:watcherSessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -311,11 +313,15 @@ function Invoke-NewAppRecovery {
 }
 
 function Get-ThemeStatus {
-    $result = Invoke-ThemeCli -Node $script:node -Cli $cli -Arguments @('status', '--port', "$Port") -TimeoutSeconds 10
-    if ($result.ExitCode -ne 0) { throw "Theme status failed (exit $($result.ExitCode)): $($result.Error) $($result.Output)" }
+    $result = Invoke-ThemeCli -Node $script:node -Cli $cli -Arguments @('status', '--port', "$Port") -TimeoutSeconds 16
+    if ($result.ExitCode -ne 0) {
+        if ($result.Error -match 'probe=discovery-[a-z-]+ elapsedMs=\d+') { throw $Matches[0] }
+        throw "Theme status failed (exit $($result.ExitCode)): probe=helper-exit"
+    }
     if (-not [string]::IsNullOrWhiteSpace($result.Error)) { Write-AutoLoadLog "STATUS STDERR $($result.Error.Trim())" }
-    if ([string]::IsNullOrWhiteSpace($result.Output)) { throw 'Theme status returned no JSON.' }
-    @($result.Output | ConvertFrom-Json)
+    if ([string]::IsNullOrWhiteSpace($result.Output)) { throw 'probe=empty-response Theme status returned no JSON.' }
+    try { @($result.Output | ConvertFrom-Json -ErrorAction Stop) }
+    catch { throw 'probe=invalid-response Theme status returned invalid JSON.' }
 }
 
 function Write-ThemeHealthWait {
@@ -333,6 +339,55 @@ function Write-ThemeHealthWait {
     $script:lastHealthWaitSignature = $signature
 }
 
+# Keep notices and consumed attempts for the running official process across
+# watcher reloads. Only a different verified process starts a fresh history.
+function Open-ThemeLayoutHistory {
+    param([string]$SessionKey, [string]$Path)
+    $history = @{ SessionKey = $SessionKey; Events = @{}; Path = $Path; Writable = $true }
+    try {
+        if ([IO.File]::Exists($Path)) {
+            $lines = [IO.File]::ReadAllLines($Path)
+            if ($lines.Length -gt 0 -and $lines[0] -ceq $SessionKey) {
+                foreach ($line in $lines) { $history.Events[$line] = $true }
+                $history.Events.Remove($SessionKey)
+            }
+        }
+    } catch {
+        $history.Writable = $false
+        Write-AutoLoadLog "LAYOUT automatic repair deferred: layout history could not be read."
+    }
+    return $history
+}
+
+function Save-ThemeLayoutEvent {
+    param([hashtable]$History, [string]$Event)
+    if ($History.Events.ContainsKey($Event)) { return $false }
+    $History.Events[$Event] = $true
+    if (-not $History.Writable) { return $false }
+    $path = $History.Path
+    $temporary = "$path.$PID.tmp"
+    try {
+        [IO.File]::WriteAllLines($temporary, [string[]](@($History.SessionKey) + @($History.Events.Keys)))
+        Publish-ThemeObservation -Temporary $temporary -Path $path
+        return $true
+    } catch {
+        $History.Writable = $false
+        Write-AutoLoadLog "LAYOUT automatic repair deferred: layout history could not be saved."
+        return $false
+    }
+}
+
+function Invoke-ThemeBase {
+    param([string]$SelectedTheme, [string]$TargetId)
+    $arguments = @('apply', '--stage', 'base', '--theme', $SelectedTheme, '--port', "$Port", '--target', $TargetId)
+    $result = Invoke-ThemeCli -Node $script:node -Cli $cli -Arguments $arguments -TimeoutSeconds 16
+    if ($result.ExitCode -ne 0) { throw "Base theme failed (exit $($result.ExitCode))." }
+    $receipt = $result.Output | ConvertFrom-Json -ErrorAction Stop
+    if ($receipt.targetId -ceq $TargetId -and $receipt.base -eq 'active') {
+        Write-AutoLoadLog "BASE applied target=$TargetId theme=$SelectedTheme source=local; full theme pending."
+    }
+}
+
 function Invoke-ThemeInjection {
     param([string]$SelectedTheme, [string]$TargetId)
     $arguments = @('apply', '--theme', $SelectedTheme, '--port', "$Port", '--target', $TargetId)
@@ -347,8 +402,14 @@ function Invoke-ThemeInjection {
         Write-ThemeHealthWait -Pending $pending
         return
     }
+    if ($verified.Count -eq 1 -and $verified[0].themeId -eq $SelectedTheme -and
+        (Get-ThemeLayoutIssue $verified[0])) {
+        # The next status read handles this layout. Do not count a layout
+        # incompatibility as a transient CLI failure or announce success.
+        return
+    }
     if ($verified.Count -ne 1 -or -not $verified[0].healthy -or $verified[0].themeId -ne $SelectedTheme) {
-        $issues = ($verified | ForEach-Object { "issues=$($_.healthIssues -join ',') decode=$($_.heroDecode.status) reason=$($_.heroDecode.reason)" }) -join '; '
+        $issues = ($verified | ForEach-Object { "issues=$($_.healthIssues -join ',') decode=$($_.heroDecode.status) reason=$($_.heroDecode.reason)$(Get-ThemeProbeDetail $_)" }) -join '; '
         throw "Theme verification failed after injection (target=$TargetId); waiting for the renderer to settle. $issues"
     }
     Write-AutoLoadLog "RESULT SUCCESS mode=inject theme=$SelectedTheme target=$TargetId."
@@ -367,7 +428,12 @@ try {
         Move-Item -LiteralPath $logPath -Destination "$logPath.old" -Force
     }
     Set-Content -LiteralPath $pidPath -Value $PID -Encoding ASCII
-    Write-AutoLoadLog "WATCHER started pid=$PID theme=$Theme port=$Port poll=$($PollSeconds)s health=$($HealthCheckSeconds)s policy=7."
+    $studioVersion = 'unknown'
+    try {
+        $version = (Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
+        if ($version -cmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { $studioVersion = $version }
+    } catch {}
+    Write-AutoLoadLog "WATCHER started pid=$PID theme=$Theme port=$Port poll=$($PollSeconds)s health=$($HealthCheckSeconds)s policy=12 studio=$studioVersion visual=windows-margin-pixels stages=base,full."
     $ignoredCodexCliOverride = Disable-ExternalCodexCliOverride
     if (-not [string]::IsNullOrWhiteSpace($ignoredCodexCliOverride)) {
         Write-AutoLoadLog 'RUNTIME bundled Codex enforced; inherited CODEX_CLI_PATH was ignored for watcher descendants.'
@@ -383,7 +449,15 @@ try {
         Write-AutoLoadLog "RECOVERY DISABLED journal could not be read: $($_.Exception.Message) Theme health checks remain active."
     }
     $choices = New-ThemeChoiceMemory -DefaultTheme $Theme
+    $layoutHistory = $null
+    $visualJournal = $null
+    try {
+        $visualRevision = Get-VisualAcceptanceRevision $root
+        $visualJournal = Open-VisualAcceptance (Join-Path $stateRoot 'auto-load.visual-acceptance.json') $visualRevision
+    } catch { Write-AutoLoadLog 'VISUAL compatibility rules unavailable; ordinary theme monitoring continues.' }
+    $visualError = $false
     $lastHealthSignature = ''
+    $lastBaseWait = ''
     $script:lastHealthWaitSignature = ''
     $lastDiscoveryIssue = ''
     $script:lastWindowObservationSignature = ''
@@ -413,6 +487,7 @@ try {
         }
         $action = 'probe'
         $session = $null
+        $receivedStatus = $false
         try {
             $now = [DateTime]::UtcNow
             # Discovery continues during CLI/recovery backoff so a new package
@@ -435,6 +510,10 @@ try {
             $matchingSessions = @($observation.Sessions | Where-Object { $_.AppPath -eq $app })
             $session = if ($matchingSessions.Count -eq 1) { $matchingSessions[0] } else { $null }
             if ($session) { Write-AppWindowObservation -Session $session }
+            $acceptVisual = $false
+            if ($visualJournal -and $session -and $observation.RecoverySafe) {
+                $acceptVisual = Set-VisualAcceptanceSession $visualJournal $session
+            }
             $key = if ($session) { $session.Key } else { '' }
             if ($key -ne $policy.AppKey) {
                 $choices = New-ThemeChoiceMemory -DefaultTheme $choices.LastTheme
@@ -443,6 +522,7 @@ try {
                 if ($session) { Write-AutoLoadLog "APP observed pid=$($session.Id) executable=$app debug=$($session.HasDebugPort)." }
             }
             $cdpReady = Test-Cdp -Port $Port
+            if (-not $cdpReady -or -not $acceptVisual) { Register-VisualContactLoss $visualJournal }
             $now = [DateTime]::UtcNow
             $debug = $false
             if ($session) { $debug = $session.HasDebugPort }
@@ -476,49 +556,117 @@ try {
                 $policy.NextHealth = [DateTime]::MinValue
             } elseif ($action -eq 'health') {
                 $status = @(Get-ThemeStatus)
-                if ($status.Count -eq 0) { throw 'Main renderer is not ready; waiting without restarting ChatGPT.' }
+                if ($status.Count -eq 0) { throw 'probe=no-main-window Main renderer is not ready; waiting without restarting ChatGPT.' }
+                $receivedStatus = $true
                 $repairs = @(Get-ThemeRepairPlan -Memory $choices -Status $status)
-                if (@($repairs | Where-Object { -not $_.Pending }).Count -gt 0) { $script:lastHealthWaitSignature = '' }
+                if (@($repairs | Where-Object Base).Count -eq 0) { $lastBaseWait = '' }
+                if (@($repairs | Where-Object Pending).Count -eq 0) { $script:lastHealthWaitSignature = '' }
                 $didRepair = $false
                 $budgetBlocked = $false
                 foreach ($repair in $repairs) {
                     # A rebuilding window must not block repairs in other,
                     # already-ready windows. Report unresolved targets below.
                     if (-not $repair.Ready -or $repair.Pending) { continue }
+                    if ($repair.LayoutIssue) {
+                        # A CDP layout check is read-only until this session's
+                        # exact identity is known and its allowance is saved.
+                        if (-not $session.Key) { continue }
+                        if ($null -eq $layoutHistory -or $layoutHistory.SessionKey -cne $session.Key) {
+                            $layoutHistory = Open-ThemeLayoutHistory $session.Key $layoutHistoryPath
+                        }
+                        $version = if ($app -match 'OpenAI\.Codex_([\d.]+)_') { $Matches[1] } else { 'unknown' }
+                        $layoutKey = "$version|$($repair.TargetId)|$($repair.DocumentId)|$($repair.Theme)|$($repair.LayoutIssue)|$($repair.Layout.signature)"
+                        if (Save-ThemeLayoutEvent $layoutHistory "notice|$layoutKey") {
+                            Write-AutoLoadLog "LAYOUT $($repair.LayoutIssue) version=$version target=$($repair.TargetId) document=$($repair.DocumentId) theme=$($repair.Theme) signature=$($repair.Layout.signature) layer=$($repair.Layout.layer) paint=$($repair.Layout.paint) coverage=$($repair.Layout.coveragePercent)%."
+                        }
+                        if ($repair.LayoutIssue -eq 'background-layout-unknown' -or -not $layoutHistory.Writable -or
+                            $layoutHistory.Events.ContainsKey("attempt|$layoutKey")) { continue }
+                    }
                     if (-not (Request-AutoLoadRepair -State $policy -Now ([DateTime]::UtcNow) -Kind inject)) {
                         if ($policy.BudgetReport) { Write-AutoLoadLog "INJECT suppressed after 3 attempts in 300s; retryAfter=$($policy.BudgetRetryAt.ToString('o'))." }
                         $budgetBlocked = $true
                         break
                     }
+                    if ($repair.LayoutIssue -and -not (Save-ThemeLayoutEvent $layoutHistory "attempt|$layoutKey")) { continue }
                     Write-AutoLoadLog "HEALTH repair target=$($repair.TargetId) theme=$($repair.Theme) issues=$($repair.Issues -join ',')."
                     Invoke-ThemeInjection -SelectedTheme $repair.Theme -TargetId $repair.TargetId
+                    $didRepair = $true
+                }
+                # A new document can appear after the initial apply process
+                # has exited. Give ready windows priority and paint only the
+                # root of loading ones. Never wait for their main here.
+                foreach ($item in $repairs) {
+                    if ($item.Base -ne 'eligible') { continue }
+                    if (-not (Request-AutoLoadRepair -State $policy -Now ([DateTime]::UtcNow) -Kind base)) {
+                        if ($policy.BudgetReport) { Write-AutoLoadLog "BASE suppressed after 3 attempts in 300s; retryAfter=$($policy.BudgetRetryAt.ToString('o'))." }
+                        break
+                    }
+                    Invoke-ThemeBase -SelectedTheme $item.Theme -TargetId $item.TargetId
                     $didRepair = $true
                 }
                 $final = $status
                 if ($didRepair) { $final = @(Get-ThemeStatus) }
                 $remaining = @(Get-ThemeRepairPlan -Memory $choices -Status $final)
+                if ($acceptVisual) {
+                    try {
+                        Invoke-VisualAcceptance $visualJournal $session $final
+                        $visualError = $false
+                    } catch {
+                        if (-not $visualError) { Write-AutoLoadLog 'VISUAL verification deferred after a monitor error; ordinary health checks continue.' }
+                        $visualError = $true
+                    }
+                }
                 # Only verified healthy or intentional-native state clears backoff.
                 if ($final.Count -gt 0 -and $remaining.Count -eq 0) {
                     $signature = ($final | ForEach-Object { "$($_.targetId):$($_.documentId):$($_.themeId):$($_.paused)" }) -join ','
                     if ($signature -ne $lastHealthSignature -or $policy.Failures -gt 0) {
-                        Write-AutoLoadLog "HEALTH OK targets=$signature."
+                        Write-AutoLoadLog "HEALTH OK targets=$signature scope=structure."
                         $lastHealthSignature = $signature
                     }
                     Reset-AutoLoadFailures -State $policy
                     $script:lastHealthWaitSignature = ''
-                } elseif ($remaining.Count -gt 0 -and @($remaining | Where-Object { -not $_.Pending }).Count -eq 0) {
-                    # Pending probes retain their health interval, without
-                    # failures, reinjection, or an unverified HEALTH OK.
-                    Write-ThemeHealthWait -Pending $remaining
+                } elseif ($remaining.Count -gt 0 -and @($remaining | Where-Object { -not $_.Pending -and -not $_.LayoutIssue -and -not $_.Base }).Count -eq 0) {
+                    $loading = @($remaining | Where-Object Base)
+                    if ($loading.Count -gt 0) {
+                        $signature = ($loading | ForEach-Object { "$($_.TargetId):$($_.DocumentId):$($_.Base)" }) -join ','
+                        if ($signature -cne $lastBaseWait) {
+                            Write-AutoLoadLog "BASE wait targets=$signature; full theme pending main surface."
+                            $lastBaseWait = $signature
+                        }
+                        $policy.NextHealth = [DateTime]::UtcNow.AddSeconds([Math]::Min(5, [int]$HealthCheckSeconds))
+                    }
+                    # Layout and decode observations keep their normal cadence.
+                    $decoding = @($remaining | Where-Object Pending)
+                    if ($decoding.Count -gt 0) { Write-ThemeHealthWait -Pending $decoding }
                     $lastHealthSignature = ''
                 } elseif (-not $budgetBlocked) {
-                    $unresolved = ($remaining | ForEach-Object { "target=$($_.TargetId) ready=$($_.Ready) issues=$($_.Issues -join ',')" }) -join '; '
+                    $unresolved = ($remaining | ForEach-Object { "target=$($_.TargetId) ready=$($_.Ready) issues=$($_.Issues -join ',')$($_.ProbeDetail)" }) -join '; '
+                    if (@($remaining | Where-Object { $_.Ready -or $_.Issues.Count -ne 1 -or $_.Issues[0] -notin @('main-not-ready','target-unavailable') }).Count -eq 0) {
+                        throw "probe=renderer-wait $unresolved"
+                    }
                     throw "Theme health is not ready or remains unhealthy; rediscovering after backoff. $unresolved"
                 }
             }
         } catch {
+            $problem = $_.Exception.Message
+            if ($action -eq 'health' -and -not $receivedStatus) { Register-VisualContactLoss $visualJournal }
+            if ($action -eq 'recover' -and $problem -match '^probe=base-active\b') {
+                Write-AutoLoadLog 'BASE applied during startup; waiting for the main surface without relaunch.'
+                $policy.NextHealth = [DateTime]::MinValue
+                if ($Once) { break }
+                Start-Sleep -Seconds $PollSeconds
+                continue
+            }
             $delay = Register-AutoLoadFailure -State $policy -Now ([DateTime]::UtcNow)
-            Write-AutoLoadLog "RESULT FAILED action=$action retryIn=$($delay)s $($_.Exception.Message)"
+            if ($action -eq 'health' -and $problem -match '^probe=(renderer-wait|no-main-window|discovery-[a-z-]+|helper-timeout|output-timeout)\b') {
+                $issue = $problem -replace ' elapsedMs=\d+', ''
+                if ($issue -cne $policy.LastProbeIssue -or $policy.Failures -eq 3 -or $policy.Failures % 5 -eq 0) {
+                    Write-AutoLoadLog "HEALTH WAIT consecutive=$($policy.Failures) retryIn=$($delay)s $problem"
+                }
+                $policy.LastProbeIssue = $issue
+            } else {
+                Write-AutoLoadLog "RESULT FAILED action=$action retryIn=$($delay)s $problem"
+            }
         }
         if ($Once) { $stopReason = 'once completed'; break }
         Start-Sleep -Seconds $PollSeconds

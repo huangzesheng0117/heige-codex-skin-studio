@@ -20,22 +20,61 @@ function copy(value, fallback = "") {
 
 const DATA_URL = /^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/=]+$/i;
 
-export function buildSkinCss({ theme, heroDataUrl, logoDataUrl = null, polaroidDataUrl = null }) {
+// 26.1218 moved the native backing into a boxless page wrapper and paints
+// its fill on ::before. Only the empty, decorative native plate is eligible.
+// Keep the outline on ::after, dialogs and sidebar surfaces intact.
+export const SHELL_BACKING = 'div[data-app-shell-surface-backing="true"][aria-hidden="true"]:empty:not([role], [popover], [inert], :is(aside, dialog, [role="dialog"], [popover], [inert]) *)';
+
+function shellBackground(scope) {
+  const plate = `${scope} [data-app-shell-workspace] ${SHELL_BACKING}`;
+  return `
+${scope} [data-app-shell-frame][data-app-shell-page-surface="true"] {
+  background-image: none !important;
+}
+
+${plate},
+${plate}::before {
+  background-color: transparent !important;
+}`;
+}
+
+function palette(theme, heroDataUrl) {
   if (!DATA_URL.test(heroDataUrl)) {
     throw new Error("hero 必须是本地 PNG、JPEG 或 WebP 数据");
   }
+  return `
+  --heige-accent: ${color(theme.colors?.accent, DEFAULT_COLORS.accent)};
+  --heige-secondary: ${color(theme.colors?.secondary, DEFAULT_COLORS.secondary)};
+  --heige-surface: ${color(theme.colors?.surface, DEFAULT_COLORS.surface)};
+  --heige-text: ${color(theme.colors?.text, DEFAULT_COLORS.text)};
+  --heige-hero: url(${JSON.stringify(heroDataUrl)});`;
+}
+
+// Standalone first paint. No page markers, menu, observers or message styles.
+// The full theme or a native-mode marker immediately disables these rules.
+export function buildBaseCss({ theme, heroDataUrl }) {
+  const scope = ':root:not([data-heige-codex-skin]):not([data-heige-codex-skin-paused="true"])';
+  const position = ["madoka-after-school", "madohomu", "moonlight-crystal"].includes(theme.decorations?.preset)
+    ? "center 42%" : "right center";
+  return `${scope} {${palette(theme, heroDataUrl)}
+  --color-background-button-primary: var(--heige-accent) !important;
+}
+${scope} #root {
+  min-height: 100vh;
+  color: var(--heige-text) !important;
+  background: var(--heige-surface) var(--heige-hero) ${position} / cover no-repeat fixed !important;
+}
+${scope} main[data-app-shell-main-surface] { background-color: transparent !important; }
+${shellBackground(scope)}`;
+}
+
+export function buildSkinCss({ theme, heroDataUrl, logoDataUrl = null, polaroidDataUrl = null }) {
   if (logoDataUrl !== null && !DATA_URL.test(logoDataUrl)) {
     throw new Error("logo 必须是本地 PNG、JPEG 或 WebP 数据");
   }
   if (polaroidDataUrl !== null && !DATA_URL.test(polaroidDataUrl)) {
     throw new Error("polaroid 必须是本地 PNG、JPEG 或 WebP 数据");
   }
-  const colors = {
-    accent: color(theme.colors?.accent, DEFAULT_COLORS.accent),
-    secondary: color(theme.colors?.secondary, DEFAULT_COLORS.secondary),
-    surface: color(theme.colors?.surface, DEFAULT_COLORS.surface),
-    text: color(theme.colors?.text, DEFAULT_COLORS.text),
-  };
   const id = String(theme.id ?? "custom").replace(/[^a-z0-9_-]/gi, "");
   const decorationCss = {
     "madoka-notebook": buildMadokaNotebookCss,
@@ -46,12 +85,7 @@ export function buildSkinCss({ theme, heroDataUrl, logoDataUrl = null, polaroidD
 
   return `/* HEIGE_CODEX_SKIN:${id} */
 :root[data-codex-window-type="electron"] {
-  color-scheme: light !important;
-  --heige-accent: ${colors.accent};
-  --heige-secondary: ${colors.secondary};
-  --heige-surface: ${colors.surface};
-  --heige-text: ${colors.text};
-  --heige-hero: url(${JSON.stringify(heroDataUrl)});
+  color-scheme: light !important;${palette(theme, heroDataUrl)}
   --color-background-surface: transparent !important;
   --color-background-panel: color-mix(in srgb, var(--heige-surface) 52%, transparent) !important;
   --color-background-button-primary: var(--heige-accent) !important;
@@ -98,8 +132,8 @@ export function buildSkinCss({ theme, heroDataUrl, logoDataUrl = null, polaroidD
   backdrop-filter: blur(20px) saturate(1.12);
 }
 
-/* The app shell now uses CSS-module classes; its semantic surface attribute
- * keeps backgrounds working across builds while retaining the legacy hooks. */
+${shellBackground(':root[data-heige-codex-skin]')}
+
 [data-app-shell-main-surface],
 [data-heige-role="main-surface"],
 main[class*="MainContentSurface"],

@@ -13,5 +13,5 @@ for (const shell of ["powershell.exe", "pwsh.exe"]) test(`watcher policy safely 
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stderr || result.stdout);
   const summary = JSON.parse(result.stdout);
-  assert.equal(summary.passed, 53);
+  assert.equal(summary.passed, 58);
 });

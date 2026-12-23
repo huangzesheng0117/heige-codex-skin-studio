@@ -105,6 +105,9 @@ test("theme surfaces and decorators support legacy and current app layouts", {
             })()`);
             assert.equal(state.color, "rgba(0, 0, 0, 0)", "native white surface must not cover the hero");
             assert.match(state.image, /linear-gradient/, "the theme's translucent wash must apply");
+            if (theme.id === "madoka-after-school-2k") {
+              assert.match(state.image, page === "home" ? /59%/ : /45%/, "use the released wash for this page");
+            }
             assert.equal(state.hero, true);
             assert.equal(state.menuCount, 1);
             if (decorations) {

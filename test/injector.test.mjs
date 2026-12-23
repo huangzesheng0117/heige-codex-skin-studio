@@ -228,4 +228,114 @@ test("status excludes auxiliary windows and isolates a disappearing main target"
   assert.equal(result[1].documentId, null);
   assert.deepEqual(result[1].healthIssues, ["target-unavailable"]);
   assert.match(result[1].error, /replacement/);
+  assert.equal(result[1].probeFailure, "connect-disconnected");
+});
+
+test("cold startup at 81 seconds extends twice and applies exactly once", async (t) => {
+  const { loaded, deps } = await fixture();
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const times = [29_999, 59_999, 81_000];
+  let injected = 0;
+  class SlowSession extends FakeSession {
+    async evaluate(expression) {
+      if (expression.includes("documentId:")) {
+        now = times.shift();
+        return { ready: now === 81_000, documentId: 1 };
+      }
+      injected++;
+      return true;
+    }
+  }
+  const result = await applySkin({ loadedTheme: loaded, port: 9341, deps: { ...deps, Session: SlowSession, pollMs: 1 } });
+  assert.equal(result.readinessMs, 81_000);
+  assert.equal(injected, 1);
+});
+
+test("prolonged offline startup retains the base at 90s without claiming full success or sending decorations", async t => {
+  const { loaded, deps } = await fixture();
+  let now = 0, baseWrites = 0, fullWrites = 0;
+  t.mock.method(Date, "now", () => now);
+  class Loading extends FakeSession {
+    async evaluate(expression) {
+      if (expression.includes("documentId:")) {
+        now += 29_999;
+        return { ready: false, documentId: 10, base: baseWrites ? "active" : "eligible" };
+      }
+      if (expression.includes("function mountBase")) {
+        baseWrites++;
+        assert.doesNotMatch(expression, /heige-madoka-cards|heigeCodexSkin\.setTheme/);
+        return "active";
+      }
+      fullWrites++;
+      return true;
+    }
+  }
+  // No stage-two assets should have been opened yet.
+  loaded.decorationPaths = { ignored: join(loaded.root, "not-loaded.png") };
+  await assert.rejects(applySkin({ loadedTheme: loaded, port: 9341,
+    deps: { ...deps, Session: Loading, pollMs: 3 } }), /probe=base-active/);
+  assert.equal(baseWrites, 1);
+  assert.equal(fullWrites, 0);
+});
+
+test("base-only requests never touch auxiliary pages or stale targets", async () => {
+  const { loaded, deps } = await fixture();
+  FakeSession.expressions = [];
+  for (const targetId of ["overlay", "gone"]) {
+    const result = await applySkin({ loadedTheme: loaded, baseOnly: true, targetId, port: 9341, deps });
+    assert.equal(result.base, "replaced");
+  }
+  assert.equal(FakeSession.expressions.length, 0);
+});
+
+test("cold readiness stops at 90 seconds and a targeted repair keeps its 30-second limit", async (t) => {
+  const { loaded, deps } = await fixture();
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  let injected = 0;
+  class NeverReady extends FakeSession {
+    async evaluate(expression) {
+      if (!expression.includes("documentId:")) injected++;
+      now += 30_000;
+      return { ready: false };
+    }
+  }
+  for (const [targetId, limit] of [[undefined, 90_000], ["one", 30_000]]) {
+    now = 0;
+    await assert.rejects(applySkin({ loadedTheme: loaded, targetId, port: 9341, deps: { ...deps, Session: NeverReady, pollMs: 1 } }), /主窗口/);
+    assert.equal(now, limit);
+    assert.equal(injected, 0);
+  }
+});
+
+test("health distinguishes discovery, connection and evaluation errors with a shared deadline", async (t) => {
+  const { deps } = await fixture();
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  await assert.rejects(skinStatus({ port: 9341, deps: {
+    fetchRendererTargets: async () => { throw new Error("discovery timed out private text"); },
+  } }), { message: "probe=discovery-timeout elapsedMs=0" });
+  class ConnectTimeout extends FakeSession {
+    async open() { throw new Error("CDP WebSocket connect timed out after 5000ms"); }
+  }
+  const [connection] = await skinStatus({ port: 9341, deps: { ...deps, Session: ConnectTimeout } });
+  assert.equal(connection.probeFailure, "connect-timeout");
+  let budget;
+  class EvaluationTimeout extends FakeSession {
+    async open() { now += 4000; }
+    async evaluate(expression, { timeoutMs }) {
+      budget = timeoutMs;
+      now += timeoutMs;
+      throw new Error("CDP Runtime.evaluate timed out after " + timeoutMs + "ms");
+    }
+  }
+  const [renderer] = await skinStatus({ port: 9341, deps: {
+    ...deps, Session: EvaluationTimeout,
+    fetchRendererTargets: async (...args) => { now += 4500; return deps.fetchRendererTargets(...args); },
+  } });
+  assert.equal(budget, 3500);
+  assert.equal(renderer.probeFailure, "evaluate-timeout");
+  assert.equal(renderer.probeElapsedMs, 12_000);
+  assert.equal(renderer.ready, false);
 });

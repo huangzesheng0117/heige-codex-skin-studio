@@ -4,10 +4,11 @@ function New-AutoLoadPolicy {
     param([string]$ProtectedAppKey = '')
     @{
         AppKey = ''; FirstSeen = [DateTime]::MinValue; CdpFailures = 0
-        Failures = 0; NextRetry = [DateTime]::MinValue
+        Failures = 0; NextRetry = [DateTime]::MinValue; LastProbeIssue = ''
         NextHealth = [DateTime]::MinValue; ManualNotified = $false
         ProtectedAppKey = $ProtectedAppKey
         Injections = [System.Collections.Generic.Queue[DateTime]]::new()
+        BasePaints = [System.Collections.Generic.Queue[DateTime]]::new()
         BudgetReports = @{}
         BudgetReport = $false; BudgetRetryAt = [DateTime]::MinValue
     }
@@ -57,6 +58,7 @@ function Register-AutoLoadFailure {
 function Reset-AutoLoadFailures {
     param([hashtable]$State)
     $State.Failures = 0
+    $State.LastProbeIssue = ''
     $State.NextRetry = [DateTime]::MinValue
     $State.ManualNotified = $false
 }
@@ -64,11 +66,13 @@ function Reset-AutoLoadFailures {
 function Request-AutoLoadRepair {
     param(
         [hashtable]$State, [DateTime]$Now,
-        [ValidateSet('inject')][string]$Kind,
+        [ValidateSet('inject','base')][string]$Kind,
         [int]$Maximum = 3, [int]$WindowSeconds = 300
     )
     # Do not let PowerShell enumerate an empty queue into $null.
     $history = $State.Injections
+    # A slow or repeatedly replaced loading screen cannot exhaust full repairs.
+    if ($Kind -eq 'base') { $history = $State.BasePaints }
     $State.BudgetReport = $false
     while ($history.Count -gt 0 -and ($Now - $history.Peek()).TotalSeconds -ge $WindowSeconds) {
         [void]$history.Dequeue()
@@ -101,6 +105,26 @@ function Test-ThemeDecodePending {
         @($issues | Where-Object { $_ -ne 'hero-decode-timeout' }).Count -eq 0)
 }
 
+function Get-ThemeLayoutIssue {
+    param($Entry)
+    # Other real failures (e.g. a broken image or a missing menu) retain
+    # their normal bounded repair. A pending decode requires no injection.
+    $issues = @($Entry.healthIssues | Where-Object { $_ -and $_ -ne 'hero-decode-timeout' })
+    if (-not $Entry.ready -or $Entry.healthy -or $Entry.paused -or $issues.Count -eq 0) { return }
+    if (@($issues | Where-Object { $_ -notin @('background-occluded','background-layout-unknown') }).Count) { return }
+    if ($issues -contains 'background-layout-unknown') { return 'background-layout-unknown' }
+    return 'background-occluded'
+}
+
+function Get-ThemeProbeDetail {
+    param($Entry)
+    # Avoid forwarding arbitrary renderer error text, even on a failed probe.
+    if ($Entry.probeFailure -cnotmatch '^(connect|evaluate)-(timeout|disconnected|refused|replaced|invalid-response|failed)$') { return '' }
+    $detail = " probe=$($Entry.probeFailure)"
+    if ("$($Entry.probeElapsedMs)" -cmatch '^\d{1,9}$') { $detail += " elapsedMs=$($Entry.probeElapsedMs)" }
+    return $detail
+}
+
 function Get-ThemeRepairPlan {
     param([hashtable]$Memory, [array]$Status)
     foreach ($entry in $Status) {
@@ -120,11 +144,21 @@ function Get-ThemeRepairPlan {
         $selected = $Memory.LastTheme
         if ($Memory.Selected.ContainsKey($entry.targetId)) { $selected = $Memory.Selected[$entry.targetId] }
         if ($entry.themeId) { $selected = $entry.themeId }
+        $base = ''
+        if (-not $entry.ready -and -not $entry.installed -and -not $entry.menu -and -not $entry.themeId -and
+            $entry.base -in @('waiting-root','eligible','active') -and
+            @($entry.healthIssues).Count -eq 1 -and $entry.healthIssues[0] -eq 'main-not-ready') {
+            $base = $entry.base
+        }
         [pscustomobject]@{
             TargetId = $entry.targetId; Theme = $selected
+            Base = $base
             Ready = [bool]$entry.ready; Issues = @($entry.healthIssues)
             DocumentId = $entry.documentId; Decode = $entry.heroDecode
+            ProbeDetail = Get-ThemeProbeDetail $entry
             Pending = Test-ThemeDecodePending -Entry $entry
+            LayoutIssue = Get-ThemeLayoutIssue $entry
+            Layout = $entry.backgroundDiagnostic
         }
     }
 }

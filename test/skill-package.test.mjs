@@ -54,6 +54,7 @@ test("installs a fresh GitHub checkout without the ignored runtime directory", {
   });
 
   const installed = join(home, ".codex/heige-codex-skin-studio");
+  assert.equal(await readFile(join(installed, "package.json"), "utf8"), await readFile(join(repoRoot, "package.json"), "utf8"));
   await access(join(installed, "src/cli.mjs"));
   await access(join(installed, "themes/madohomu/theme.json"));
   await assert.rejects(access(join(installed, "runtime")), { code: "ENOENT" });
@@ -84,14 +85,18 @@ test("packages and installs a self-contained Windows distribution", {
   ]);
 
   const installed = join(home, ".codex/heige-codex-skin-studio");
+  assert.equal(await readFile(join(installed, "package.json"), "utf8"), await readFile(join(repoRoot, "package.json"), "utf8"));
   for (const relative of [
     "src/cli.mjs",
+    "src/visual-compat.mjs",
     "themes/madoka-notebook/theme.json",
     "scripts/windows/apply.ps1",
     "scripts/windows/apply.bat",
     "scripts/windows/install.ps1",
     "scripts/windows/lib/common.ps1",
     "scripts/windows/lib/auto-load-policy.ps1",
+    "scripts/windows/lib/visual-acceptance.ps1",
+    "scripts/windows/lib/read-margin-colors.ps1",
     "scripts/windows/lib/fresh-start-policy.ps1",
     "scripts/windows/lib/startup-registration.ps1",
     "scripts/windows/lib/startup-evidence.ps1",

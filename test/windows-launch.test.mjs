@@ -110,7 +110,7 @@ test("a closed app can be launched with CDP without restart authority", { skip: 
   assert.equal(result.starts, 1);
 });
 
-async function applyScenario({ applyExitCode = 0, states, flags = "", envPort = "", verificationTimeout = 0.2 }) {
+async function applyScenario({ applyExitCode = 0, applyError = "", states, flags = "", envPort = "", verificationTimeout = 0.2 }) {
   const root = await mkdtemp(join(tmpdir(), "heige-launch-test-"));
   const dir = join(root, "scripts", "windows");
   await mkdir(join(dir, "lib"), { recursive: true });
@@ -119,7 +119,7 @@ async function applyScenario({ applyExitCode = 0, states, flags = "", envPort = 
   const common = [
     "$ErrorActionPreference='Stop'",
     "$global:scenario = ConvertFrom-Json @'",
-    JSON.stringify({ applyExitCode, states }),
+    JSON.stringify({ applyExitCode, applyError, states }),
     "'@",
     "$global:commands=@(); $global:statusCalls=0",
     "function Start-CodexWithCdp {",
@@ -134,8 +134,10 @@ async function applyScenario({ applyExitCode = 0, states, flags = "", envPort = 
     "  $Command=$Arguments[0]",
     "  $global:commands += $Command",
     "  if($Command -eq 'apply'){",
-    "    [pscustomobject]@{ExitCode=$global:scenario.applyExitCode;Output='{\"applied\":1}';Error=''}",
+    "    if($TimeoutSeconds -ne 110){throw 'cold start helper needs time for extended readiness and one injection'}",
+    "    [pscustomobject]@{ExitCode=$global:scenario.applyExitCode;Output='{\"applied\":1}';Error=$global:scenario.applyError}",
     "  } else {",
+    "    if($TimeoutSeconds -gt 16){throw 'status exceeded helper cap'}",
     "    $index=[Math]::Min($global:statusCalls,$global:scenario.states.Count-1)",
     "    $global:statusCalls++",
     "    $state=$global:scenario.states[$index]",
@@ -164,6 +166,13 @@ test("failed native apply exits immediately without a success message", { skip: 
   assert.match(result.error, /exit code 7/);
   assert.deepEqual(result.commands, ["apply"]);
   assert.doesNotMatch(result.output, /皮肤已应用/);
+});
+
+test("cold-start base is pending until the full surface can be verified", { skip: !windows }, async () => {
+  const result = await applyScenario({ applyExitCode: 1, applyError: "probe=base-active waiting for main surface", states: [] });
+  assert.match(result.error, /^probe=base-active/);
+  assert.deepEqual(result.commands, ["apply"]);
+  assert.equal(result.restart, false);
 });
 
 test("success requires a stable document even when targetId stays the same", { skip: !windows }, async () => {

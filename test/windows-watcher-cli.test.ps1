@@ -6,7 +6,8 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($watcherPath, [
 if ($errors.Count -gt 0) { throw ($errors.Message -join '; ') }
 # Extract only health wrappers. Never invoke the live watcher or launch functions.
 . (Join-Path $PSScriptRoot '..\scripts\windows\lib\auto-load-policy.ps1')
-$wanted = @('Get-ThemeStatus','Invoke-ThemeInjection','Write-ThemeHealthWait')
+. (Join-Path $PSScriptRoot '..\scripts\windows\lib\common.ps1')
+$wanted = @('Get-ThemeStatus','Invoke-ThemeInjection','Invoke-ThemeBase','Write-ThemeHealthWait','Open-ThemeLayoutHistory','Save-ThemeLayoutEvent')
 foreach ($definition in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -40,10 +41,17 @@ function Error-Of([scriptblock]$Action) {
 }
 
 Reset-Mocks
-$script:responses.Enqueue((Result 17 '' 'status failed'))
-Assert-Equal ((Error-Of { Get-ThemeStatus }) -like '*exit 17*status failed*') $true 'status exit failure is propagated'
-Assert-Equal $script:calls[0].TimeoutSeconds 10 'status deadline'
+$script:responses.Enqueue((Result 17 '' 'raw internal error from renderer'))
+Assert-Equal (Error-Of { Get-ThemeStatus }) 'Theme status failed (exit 17): probe=helper-exit' 'keep exit code without echoing renderer text'
+Assert-Equal $script:calls[0].TimeoutSeconds 16 'status deadline includes room for command completion and output'
 Assert-Equal $script:messages.Count 0 'status failure never logs success'
+
+Reset-Mocks
+$script:responses.Enqueue((Result 1 '' 'error probe=discovery-timeout elapsedMs=5010 private URL'))
+Assert-Equal (Error-Of { Get-ThemeStatus }) 'probe=discovery-timeout elapsedMs=5010' 'bounded discovery diagnosis'
+$script:responses.Enqueue((Result 0 '{bad response'))
+Assert-Equal (Error-Of { Get-ThemeStatus }) 'probe=invalid-response Theme status returned invalid JSON.' 'malformed CLI status'
+Assert-Equal (Get-ThemeProbeDetail @{probeFailure='unexpected content';probeElapsedMs='unknown'}) '' 'invalid probe diagnostics not forwarded'
 
 Reset-Mocks
 $script:responses.Enqueue('helper timed out')
@@ -164,4 +172,92 @@ Assert-Equal $script:repairTargets.Count 1 'a pending window does not block a di
 Assert-Equal $script:repairTargets[0] 'second:second-choice' 'mixed real error and timeout repairs the selected theme'
 Assert-Equal $script:budgetCalls 1 'only the real repair consumes the existing budget'
 Assert-Equal @($script:messages | Where-Object { $_ -like 'HEALTH OK*' }).Count 1 'repaired sibling does not falsely validate the pending window'
+
+# Use the same status, planning and budget branch as a running watcher. Carry
+# the history across a simulated watcher reload while its app stays alive.
+Reset-Mocks
+$script:repairTargets.Clear(); $script:budgetCalls = 0
+$session = @{Key='123:133125678901234567'}
+$app = 'C:\Fake\OpenAI.Codex_26.1117.3838.0_x64__package\app\ChatGPT.exe'
+$layoutHistory = $null
+$layoutHistoryPath = Join-Path ([IO.Path]::GetTempPath()) ("heige-layout-" + [Guid]::NewGuid().ToString('N'))
+$blocked = [pscustomobject]@{
+    targetId='layout';documentId=100;themeId='selected';ready=$true;paused=$false;healthy=$false
+    healthIssues=@('background-occluded','hero-decode-timeout')
+    backgroundDiagnostic=@{signature='background-occluded:backing:solid';layer='backing';paint='solid';coveragePercent=99}
+}
+try {
+    $script:healthStatus = @($blocked); $script:afterRepair = @($blocked)
+    . $runHealth
+    $blocked.backgroundDiagnostic.coveragePercent = 98
+    . $runHealth
+    $layoutHistory = $null
+    . $runHealth
+    Assert-Equal $script:repairTargets.Count 1 'known occlusion consumes exactly one repair across watcher replacement and geometry jitter'
+    Assert-Equal $script:budgetCalls 1 'monitoring unchanged occlusion consumes no further repair budget'
+    Assert-Equal @($script:messages | Where-Object { $_ -like 'LAYOUT background-occluded version=26.1117.3838.0*' }).Count 1 'package version and diagnosis logged once'
+    Assert-Equal @($script:messages | Where-Object { $_ -like 'HEALTH OK*' }).Count 0 'occluded window cannot pass verification'
+    $blocked.healthIssues = @('background-layout-unknown')
+    $blocked.backgroundDiagnostic.signature = 'background-layout-unknown:decor:gradient'
+    . $runHealth
+    . $runHealth
+    Assert-Equal $script:repairTargets.Count 1 'unrecognized layout never triggers injection'
+    Assert-Equal @($script:messages | Where-Object { $_ -like 'LAYOUT background-layout-unknown*' }).Count 1 'unrecognized layout is reported once'
+    $blocked.healthIssues = @('background-occluded')
+    $blocked.backgroundDiagnostic.signature = 'background-occluded:backing:solid'
+    $blocked.documentId = 101
+    . $runHealth
+    Assert-Equal $script:repairTargets.Count 2 'new document receives a fresh allowance'
+    $blocked.themeId = 'alternate'
+    . $runHealth
+    Assert-Equal $script:repairTargets[2] 'layout:alternate' 'changed theme uses its own allowance and selected ID'
+    $blocked.healthIssues = @('background-layout-unknown','hero-load-failed')
+    $script:afterRepair = @([pscustomobject]@{targetId='layout';themeId='alternate';documentId=101;ready=$true;healthy=$true;paused=$false})
+    . $runHealth
+    Assert-Equal $script:repairTargets.Count 4 'independent real image failure remains repairable'
+    Assert-Equal @($script:messages | Where-Object { $_ -like 'HEALTH OK*' }).Count 1 'genuine visual recovery can pass'
+} finally {
+    [IO.File]::Delete($layoutHistoryPath)
+}
+Reset-Mocks
+$script:repairTargets.Clear(); $script:budgetCalls = 0
+$choices = New-ThemeChoiceMemory 'selected'
+$policy = New-AutoLoadPolicy
+$script:healthStatus = @([pscustomobject]@{
+    targetId='moving'; ready=$false; documentId=$null; healthy=$false; paused=$false; themeId=$null
+    healthIssues=@('target-unavailable'); probeFailure='evaluate-timeout'; probeElapsedMs=9012; error='private text'
+})
+$probeMessage = Error-Of { . $runHealth }
+Assert-Equal $probeMessage 'probe=renderer-wait target=moving ready=False issues=target-unavailable probe=evaluate-timeout elapsedMs=9012' 'preserve stage and latency only'
+Assert-Equal $script:budgetCalls 0 'no injection for failed probe'
+Assert-Equal $script:repairTargets.Count 0 'unavailable renderer cannot be repaired blindly'
+$script:healthStatus = @()
+Assert-Equal ((Error-Of { . $runHealth }) -like 'probe=no-main-window *') $true 'missing main renderer is classified'
+Reset-Mocks
+$script:repairTargets.Clear(); $script:budgetCalls = 0
+$policy = New-AutoLoadPolicy; $choices = New-ThemeChoiceMemory 'selected'
+$HealthCheckSeconds = 15; $lastBaseWait = ''; $lastHealthSignature = ''
+$loadingWindow = [pscustomobject]@{targetId='intro';documentId=22;ready=$false;healthy=$false;paused=$false;themeId=$null;installed=$false;menu=$false;healthIssues=@('main-not-ready');base='waiting-root'}
+$script:healthStatus = @($loadingWindow)
+. $runHealth
+Assert-Equal $script:calls.Count 0 'no injection before the root exists'
+$loadingWindow.base='eligible'
+$script:responses.Enqueue((Result 0 '{"targetId":"intro","base":"active"}'))
+. $runHealth
+Assert-Equal ($script:calls[0].Arguments -join ' ') 'apply --stage base --theme selected --port 9341 --target intro' 'targeted base only'
+$loadingWindow.base='active'
+. $runHealth
+. $runHealth
+Assert-Equal $script:calls.Count 1 'waiting with base does not repaint'
+Assert-Equal $script:budgetCalls 1 'waiting does not consume retries'
+Assert-Equal $script:repairTargets.Count 0 'full injection requires a stable surface'
+Assert-Equal @($script:messages | Where-Object { $_ -like 'HEALTH OK*' }).Count 0 'base alone is not full health'
+Assert-Equal @($script:messages | Where-Object { $_ -like 'BASE wait*intro:22:active*' }).Count 1 'deduplicate long offline waits'
+$loadingWindow.ready=$true; $loadingWindow.base=''; $loadingWindow.healthIssues=@('menu-missing-or-duplicated')
+$script:afterRepair=@([pscustomobject]@{targetId='intro';documentId=22;ready=$true;paused=$false;healthy=$true;themeId='selected';healthIssues=@()})
+. $runHealth
+. $runHealth
+Assert-Equal $script:repairTargets.Count 1 'finish once when main arrives'
+Assert-Equal $script:repairTargets[0] 'intro:selected' 'choice preserved through offline startup'
+Assert-Equal @($script:messages | Where-Object { $_ -like 'HEALTH OK*' }).Count 1 'only full health can pass'
 [pscustomobject]@{passed=$script:passed}|ConvertTo-Json -Compress

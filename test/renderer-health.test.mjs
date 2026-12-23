@@ -9,7 +9,7 @@ const heroUrl = "data:image/png;base64,AAAA";
 
 function probeFixture(overrides = {}) {
   const html = { dataset: { heigeCodexSkin: "demo", ...overrides.dataset } };
-  const root = {};
+  const root = { getBoundingClientRect: () => ({ width: 1000, height: 800 }) };
   const main = { getBoundingClientRect: () => ({ width: 1000, height: 800 }) };
   const hiddenMain = { getBoundingClientRect: () => ({ width: 0, height: 0 }) };
   const style = { get textContent() { return overrides.styleText ?? "#root { background: ... }"; } };
@@ -63,7 +63,7 @@ test("health probe verifies the effective image and transparent content surface"
   const { heroDecode, ...health } = await probe();
   assert.deepEqual(health, {
     installed: true, menu: true, themeId: "demo", ready: true,
-    healthy: true, paused: false, healthIssues: [], documentId: 1234,
+    healthy: true, paused: false, healthIssues: [], documentId: 1234, pageKind: "unknown",
   });
   assert.equal(heroDecode.status, "decoded");
   assert.equal(heroDecode.reason, null);
@@ -82,6 +82,112 @@ test("health probe detects missing and duplicate style/menu nodes", async () => 
     assert.equal(result.healthy, false);
     assert.ok(result.healthIssues.includes("style-missing-or-duplicated"));
     assert.ok(result.healthIssues.includes("menu-missing-or-duplicated"));
+  }
+});
+
+function backingFixture({ known = true, nodeStyle = {}, workspaceStyle = {}, frameSurface, area, content = false, role, followed = false, ...options } = {}) {
+  const fixture = probeFixture(options);
+  const { document, getComputedStyle: existingStyle } = fixture.context;
+  const main = document.querySelector("main");
+  const root = document.getElementById("root");
+  const rect = { left: 100, top: 10, right: 1000, bottom: 800, width: 900, height: 790 };
+  const transparent = {
+    visibility: "visible", opacity: "1", display: "block", position: "relative",
+    zIndex: "auto", backgroundColor: "rgba(0, 0, 0, 0)", backgroundImage: "none",
+  };
+  const workspace = {
+    parentElement: root, hasAttribute: (name) => name === "data-app-shell-workspace"
+      || (name === "data-app-shell-frame" && frameSurface !== undefined),
+    getAttribute: (name) => name === "data-app-shell-page-surface" ? frameSurface : null,
+    getBoundingClientRect: () => rect,
+  };
+  const backing = {
+    tagName: "DIV", childNodes: content ? [{}] : [], parentElement: workspace,
+    getAttribute: (name) => known && name === "data-app-shell-surface-backing" ? "true" : null,
+    hasAttribute: (name) => name === "role" && Boolean(role),
+    getBoundingClientRect: () => area ?? rect,
+  };
+  main.parentElement = workspace;
+  main.previousElementSibling = followed ? null : backing;
+  main.getBoundingClientRect = () => rect;
+  fixture.context.getComputedStyle = (node) => {
+    if (node === backing) return { ...transparent, position: "absolute", pointerEvents: "none", backgroundColor: "white", ...nodeStyle };
+    if (node === workspace) return { ...transparent, ...workspaceStyle };
+    return existingStyle(node);
+  };
+  return fixture;
+}
+
+test("opaque sibling backing is detected independently of decoded hero and transparent main", async () => {
+  const result = await backingFixture().run();
+  assert.equal(result.heroDecode.status, "decoded");
+  assert.deepEqual(result.healthIssues, ["background-occluded"]);
+  assert.equal(result.backgroundDiagnostic.layer, "surface-backing");
+  assert.equal(result.backgroundDiagnostic.coveragePercent, 100);
+  assert.equal(result.backgroundDiagnostic.signature, "background-occluded:surface-backing:opaque-color");
+  const clear = await backingFixture({ nodeStyle: { backgroundColor: "color(srgb 1 1 1 / 0)" } }).run();
+  assert.equal(clear.healthy, true);
+  assert.equal(clear.backgroundDiagnostic, undefined);
+});
+
+test("an unknown decorative backing is diagnostic only and omits DOM or image data", async () => {
+  const unknown = await backingFixture({ known: false, nodeStyle: {
+    backgroundColor: "transparent", backgroundImage: 'url("private-image-location")',
+  } }).run();
+  assert.deepEqual(unknown.healthIssues, ["background-layout-unknown"]);
+  assert.equal(unknown.backgroundDiagnostic.paint, "image");
+  assert.equal(JSON.stringify(unknown).includes("private-image-location"), false);
+  const noBox = backingFixture();
+  noBox.context.document.getElementById("root").getBoundingClientRect = () => ({ width: 0, height: 0 });
+  const noRootPaint = await noBox.run();
+  assert.deepEqual(noRootPaint.healthIssues, ["background-layout-unknown"]);
+  assert.equal(noRootPaint.backgroundDiagnostic.layer, "root");
+});
+
+test("small, hidden and interactive panels do not count as theme backings", async () => {
+  for (const settings of [
+    { area: { left: 0, top: 10, right: 130, bottom: 800 } },
+    { nodeStyle: { visibility: "hidden" } }, { nodeStyle: { opacity: "0" } },
+    { workspaceStyle: { opacity: "0" } }, { workspaceStyle: { opacity: "0.5" } },
+    { nodeStyle: { pointerEvents: "auto" } }, { known: false, role: "dialog" },
+    { known: false, content: true }, { known: false, followed: true },
+    { dataset: { heigeCodexSkinPaused: "true" } },
+  ]) {
+    assert.equal((await backingFixture(settings).run()).healthy, true, JSON.stringify(settings));
+  }
+});
+
+test("background visibility distinguishes translucent frame gradients and uncertain painted ancestors", async () => {
+  const transparentBacking = { backgroundColor: "transparent" };
+  const translucent = "linear-gradient(90deg, color(srgb 1 1 1 / 0.5), rgba(255, 255, 255, 0.2) 100%)";
+  for (const settings of [
+    { nodeStyle: { ...transparentBacking, backgroundImage: translucent } },
+    { nodeStyle: transparentBacking, workspaceStyle: { backgroundImage: translucent } },
+  ]) {
+    assert.equal((await backingFixture(settings).run()).healthy, true);
+  }
+  const opaque = "linear-gradient(rgb(255, 255, 255), rgb(25, 25, 25))";
+  const result = await backingFixture({ nodeStyle: transparentBacking, workspaceStyle: { backgroundImage: opaque } }).run();
+  assert.deepEqual(result.healthIssues, ["background-layout-unknown"]);
+  assert.equal(result.backgroundDiagnostic.layer, "content-ancestor");
+  assert.equal(result.backgroundDiagnostic.paint, "gradient");
+});
+
+test("the full workspace frame's uniform half-white tint is reported as a layout warning", async () => {
+  const run = (image, frameSurface) => backingFixture({
+    frameSurface, nodeStyle: { backgroundColor: "transparent" }, workspaceStyle: { backgroundImage: image },
+  }).run();
+  const white = "color(srgb 1 1 1 / 0.5)";
+  const tint = `linear-gradient(${white}, ${white})`;
+  for (const image of [tint, "linear-gradient(rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0.5))"]) {
+    const washed = await run(image, "true");
+    assert.equal(washed.heroDecode.status, "decoded");
+    assert.deepEqual(washed.healthIssues, ["background-layout-unknown"]);
+    assert.equal(washed.backgroundDiagnostic.paint, "white-frame-wash");
+  }
+  for (const [image, surface] of [[tint, undefined], [tint, "false"], ["none", "true"],
+    [`linear-gradient(${white}, color(srgb 1 1 1 / 0.2))`, "true"]]) {
+    assert.equal((await run(image, surface)).healthy, true);
   }
 });
 

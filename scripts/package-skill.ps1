@@ -62,6 +62,9 @@ try {
             "heige-codex-skin-studio/SKILL.md",
             "heige-codex-skin-studio/scripts/install.ps1",
             "heige-codex-skin-studio/payload/src/cli.mjs",
+            "heige-codex-skin-studio/payload/src/visual-compat.mjs",
+            "heige-codex-skin-studio/payload/scripts/windows/lib/visual-acceptance.ps1",
+            "heige-codex-skin-studio/payload/scripts/windows/lib/read-margin-colors.ps1",
             "heige-codex-skin-studio/payload/themes/madoka-notebook/theme.json",
             "heige-codex-skin-studio/payload/scripts/windows/apply.ps1"
         )) {

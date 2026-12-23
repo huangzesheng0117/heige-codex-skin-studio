@@ -15,10 +15,15 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 Start-CodexWithCdp -Port $Port -AllowRestart:$AllowRestart
 $node = Get-NodeRuntime -AppPath (Get-CodexApp)
-$applied = Invoke-ThemeCli -Node $node -Cli $cli -Arguments @('apply', '--theme', $Theme, '--port', "$Port") -TimeoutSeconds 45
+# Cold renderer discovery may extend twice to 90s. Leave room for loading
+# assets, applying once and draining the child pipes after that deadline.
+$applied = Invoke-ThemeCli -Node $node -Cli $cli -Arguments @('apply', '--theme', $Theme, '--port', "$Port") -TimeoutSeconds 110
 if (-not [string]::IsNullOrWhiteSpace($applied.Output)) { Write-Output $applied.Output.TrimEnd() }
 if (-not [string]::IsNullOrWhiteSpace($applied.Error)) { Write-Output $applied.Error.TrimEnd() }
 if ($applied.ExitCode -ne 0) {
+    if ($applied.Error -match 'probe=base-active\b') {
+        throw 'probe=base-active Local wallpaper is installed. Waiting for the main surface before completing the theme.'
+    }
     throw "Theme injection failed with exit code $($applied.ExitCode); theme success was not verified."
 }
 
@@ -33,7 +38,7 @@ while ($verification.Elapsed.TotalSeconds -lt $VerificationTimeoutSeconds) {
     try {
         $remaining = $VerificationTimeoutSeconds - $verification.Elapsed.TotalSeconds
         if ($remaining -lt 0.01) { break }
-        $checked = Invoke-ThemeCli -Node $node -Cli $cli -Arguments @('status', '--port', "$Port") -TimeoutSeconds ([Math]::Min(10, $remaining))
+        $checked = Invoke-ThemeCli -Node $node -Cli $cli -Arguments @('status', '--port', "$Port") -TimeoutSeconds ([Math]::Min(16, $remaining))
         if ($checked.ExitCode -ne 0) { throw "Theme status failed with exit code $($checked.ExitCode): $($checked.Error.Trim())" }
         $status = @($checked.Output | ConvertFrom-Json)
         # Keep the last renderer evidence independently from CLI/transport
@@ -47,6 +52,7 @@ while ($verification.Elapsed.TotalSeconds -lt $VerificationTimeoutSeconds) {
                 targetId = $_.targetId; documentId = $_.documentId; themeId = $_.themeId
                 ready = $_.ready; healthy = $_.healthy; paused = $_.paused
                 healthIssues = @($_.healthIssues); heroDecode = $decode
+                probeFailure = $_.probeFailure; probeElapsedMs = $_.probeElapsedMs
             }
         })
         $lastValidStatus = ConvertTo-Json -InputObject $details -Depth 5 -Compress
@@ -59,7 +65,7 @@ while ($verification.Elapsed.TotalSeconds -lt $VerificationTimeoutSeconds) {
                     $lastProblem = "Second healthy observation arrived after the verification deadline"
                     break
                 }
-                Write-Host "皮肤已应用并通过主窗口健康校验：$Theme"
+                Write-Output "皮肤已应用并通过主窗口健康校验：$Theme"
                 return
             }
             $lastHealthyTargets = $targets

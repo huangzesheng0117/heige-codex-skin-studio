@@ -6,6 +6,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# The watcher emits UTF-8 even under a Chinese legacy console code page.
+# PowerShell uses Console.OutputEncoding when reading a native child pipe.
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $OutputEncoding
 . (Join-Path $PSScriptRoot "lib\common.ps1")
 $ignoredCodexCliOverride = Disable-ExternalCodexCliOverride
 

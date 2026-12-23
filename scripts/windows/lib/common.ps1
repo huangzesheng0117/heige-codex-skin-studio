@@ -138,12 +138,31 @@ function ConvertTo-WindowsProcessArgument {
     return $quoted.ToString()
 }
 
+function Publish-ThemeObservation {
+    param([string]$Temporary, [string]$Path)
+    # A reader can briefly deny delete-sharing during atomic replacement.
+    # Never delete the previous receipt, or retry a permission/format error.
+    $delays = @(25,75,150)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            if ([IO.File]::Exists($Path)) {
+                [IO.File]::Replace($Temporary, $Path, [System.Management.Automation.Language.NullString]::Value)
+            } else { [IO.File]::Move($Temporary, $Path) }
+            return
+        } catch {
+            $code = $_.Exception.GetBaseException().HResult -band 0xffff
+            if ($code -notin @(32,33) -or $attempt -ge $delays.Count) { throw }
+            Start-Sleep -Milliseconds $delays[$attempt]
+        }
+    }
+}
+
 function Invoke-ThemeCli {
     param(
         [Parameter(Mandatory = $true)][string]$Node,
         [Parameter(Mandatory = $true)][string]$Cli,
         [string[]]$Arguments = @(),
-        [ValidateRange(0.01, 60)][double]$TimeoutSeconds = 10
+        [ValidateRange(0.01, 110)][double]$TimeoutSeconds = 10
     )
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $Node
@@ -172,12 +191,12 @@ function Invoke-ThemeCli {
             # This handle belongs only to the Node CLI created above. Never
             # enumerate or terminate ChatGPT or other application processes.
             $child.Kill()
-            throw "Theme CLI helper timed out after $TimeoutSeconds seconds; only that helper was stopped."
+            throw "probe=helper-timeout Theme CLI helper timed out after $TimeoutSeconds seconds; only that helper was stopped."
         }
         $remainingMs = [int][Math]::Max(0, [Math]::Floor($TimeoutSeconds * 1000 - $elapsed.Elapsed.TotalMilliseconds))
         $streams = [System.Threading.Tasks.Task[]]@($stdout, $stderr)
         if (-not [System.Threading.Tasks.Task]::WaitAll($streams, $remainingMs)) {
-            throw "Theme CLI output collection timed out after $TimeoutSeconds seconds."
+            throw "probe=output-timeout Theme CLI output collection timed out after $TimeoutSeconds seconds."
         }
         return [pscustomobject]@{
             ExitCode = $child.ExitCode

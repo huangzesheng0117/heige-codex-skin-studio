@@ -17,6 +17,19 @@ function buildCardPresetCss({
   composerBackground,
 }) {
   const root = `:root[data-heige-decoration="${preset}"]`;
+  const hero = "var(--heige-hero) center 42% / cover no-repeat fixed";
+  const homeBackground = homeWash
+    ? `${homeWash}, linear-gradient(180deg, rgba(255,255,255,.03) 0 50%, color-mix(in srgb, var(--heige-surface) 54%, transparent) 100%), ${hero}`
+    : hero;
+  const taskBackground = taskWash
+    ? `${taskWash}, linear-gradient(180deg, rgba(255,255,255,.02) 0 68%, color-mix(in srgb, var(--heige-surface) 30%, transparent) 100%), ${hero}`
+    : hero;
+  const homeSurface = homeWash
+    ? "linear-gradient(180deg, rgba(255,255,255,.02) 0 59%, color-mix(in srgb, var(--heige-surface) 48%, transparent) 100%)"
+    : "transparent";
+  const taskSurface = taskWash
+    ? "linear-gradient(90deg, color-mix(in srgb, var(--heige-surface) 20%, transparent), rgba(255,255,255,.02) 45%, color-mix(in srgb, var(--heige-surface) 12%, transparent))"
+    : "transparent";
   return `
 ${root} {
   --heige-magical-line: ${line};
@@ -25,17 +38,11 @@ ${root} {
 }
 
 ${root} #root {
-  background:
-    ${homeWash},
-    linear-gradient(180deg, rgba(255,255,255,.03) 0 50%, color-mix(in srgb, var(--heige-surface) 54%, transparent) 100%),
-    var(--heige-hero) center 42% / cover no-repeat fixed !important;
+  background: ${homeBackground} !important;
 }
 
 ${root}[data-heige-madoka-page="task"] #root {
-  background:
-    ${taskWash},
-    linear-gradient(180deg, rgba(255,255,255,.02) 0 68%, color-mix(in srgb, var(--heige-surface) 30%, transparent) 100%),
-    var(--heige-hero) center 42% / cover no-repeat fixed !important;
+  background: ${taskBackground} !important;
 }
 
 ${root} .app-shell-left-panel {
@@ -48,14 +55,14 @@ ${root}[data-heige-madoka-page="home"] [data-app-shell-main-surface],
 ${root}[data-heige-madoka-page="home"] [data-heige-role="main-surface"],
 ${root}[data-heige-madoka-page="home"] .main-surface,
 ${root}[data-heige-madoka-page="home"] .browser-main-surface {
-  background: linear-gradient(180deg, rgba(255,255,255,.02) 0 59%, color-mix(in srgb, var(--heige-surface) 48%, transparent) 100%) !important;
+  background: ${homeSurface} !important;
 }
 
 ${root}[data-heige-madoka-page="task"] [data-app-shell-main-surface],
 ${root}[data-heige-madoka-page="task"] [data-heige-role="main-surface"],
 ${root}[data-heige-madoka-page="task"] .main-surface,
 ${root}[data-heige-madoka-page="task"] .browser-main-surface {
-  background: linear-gradient(90deg, color-mix(in srgb, var(--heige-surface) 20%, transparent), rgba(255,255,255,.02) 45%, color-mix(in srgb, var(--heige-surface) 12%, transparent)) !important;
+  background: ${taskSurface} !important;
 }
 
 ${root} .heige-madoka-icon {
